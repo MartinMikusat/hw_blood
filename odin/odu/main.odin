@@ -150,8 +150,6 @@ free_cstring :: proc(s: cstring) {
 
 MAX_QUEUED_FDS :: 1024
 MAX_DFS_DEPTH :: 64
-// Maximum number of child directories opened speculatively per spill batch.
-MAX_SPILL_BATCH :: 16
 
 report_open_error :: proc(shared: ^Shared, path: cstring) {
 	sync.atomic_store_explicit(&shared.had_error, 1, .Relaxed)
@@ -400,9 +398,6 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 		queued_hint := sync.atomic_load_explicit(&shared.queued, .Relaxed)
 		if waiting_hint > 0 || (depth < MAX_DFS_DEPTH && queued_hint < shared.num_workers * 6) {
 			spill_count := child_count - 1
-			if spill_count > MAX_SPILL_BATCH {
-				spill_count = MAX_SPILL_BATCH
-			}
 			opened := 0
 			consumed := 0
 			for i := 0; i < spill_count; i += 1 {
@@ -558,9 +553,6 @@ process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 		queued_hint := sync.atomic_load_explicit(&shared.queued, .Relaxed)
 		if waiting_hint > 0 || (depth < MAX_DFS_DEPTH && queued_hint < shared.num_workers * 6) {
 			spill_count := child_count - 1
-			if spill_count > MAX_SPILL_BATCH {
-				spill_count = MAX_SPILL_BATCH
-			}
 			opened := 0
 			consumed := 0
 			for i := 0; i < spill_count; i += 1 {

@@ -84,7 +84,7 @@ ignore_glob :: proc(p, s: string) -> bool {
 				return false
 			}
 			i := 1
-			negate := i < len(p) && p[i] == '!'
+			negate := i < len(p) && (p[i] == '!' || p[i] == '^')
 			if negate {
 				i += 1
 			}
@@ -540,11 +540,11 @@ walk_dir :: proc(w: ^Worker, job: Job) {
 		if seen_gitignore {
 			ignore_add_file(w, node, job.path, ".gitignore")
 		}
-		if seen_rgignore {
-			ignore_add_file(w, node, job.path, ".rgignore")
-		}
 		if seen_ignore {
 			ignore_add_file(w, node, job.path, ".ignore")
+		}
+		if seen_rgignore {
+			ignore_add_file(w, node, job.path, ".rgignore")
 		}
 		ignore = node
 	}
