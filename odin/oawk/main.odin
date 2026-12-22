@@ -6,6 +6,7 @@ import "core:os"
 import "core:simd"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 
@@ -303,8 +304,7 @@ find2_vec :: proc(data: []u8, from: int, to: int, vec1: #simd[16]u8, n1: u8, vec
 // 16-byte NEON newline scan. Caller guarantees p < limit and >= 16
 // readable padding bytes past limit (sentinel '\n'), so the unaligned
 // load at any p < limit is in bounds and a newline is always found.
-find_nl_simd :: #force_inline proc(d: [^]u8, start: int) -> int #no_bounds_check {
-	v_nl: #simd[16]u8 = '\n'
+find_nl_simd :: #force_inline proc(d: [^]u8, start: int, v_nl: #simd[16]u8) -> int #no_bounds_check {
 	p := start
 	for {
 		v := intrinsics.unaligned_load((^#simd[16]u8)(&d[p]))
@@ -2595,6 +2595,22 @@ Awk_Worker :: struct {
 	need_fallback: bool,
 	fm:            FlatMap,
 	out:           [dynamic]u8,
+	gidx:          int,
+	gsub_sh:       ^Gsub_Batch_Shared,
+}
+
+// Persistent-thread state for batched parallel gsub (run_fast_gsub).
+// Only the 3 spawned threads increment done_count; main thread runs
+// worker 0 and waits on done_count == 3 under mu, so no missed wakeup.
+Gsub_Batch_Shared :: struct {
+	mu:         sync.Mutex,
+	cond:       sync.Cond,
+	sub_s:      [4]i64,
+	sub_e:      [4]i64,
+	k:          int,
+	generation: int,
+	done_count: int,
+	shutdown:   bool,
 }
 
 i64_add_ok :: proc(a, b: i64) -> (i64, bool) {
@@ -2613,6 +2629,42 @@ can_parallel_file :: proc(inputs: []Input) -> (fd: c.int, size: i64, ok: bool) {
 	size = i64(st.st_size)
 	if size < (1 << 20) { return 0, 0, false }
 	return fd, size, true
+}
+
+// Split [range_start, range_end) into up to n non-empty line-aligned ranges.
+split_file_lines_in :: proc(fd: c.int, range_start: i64, range_end: i64, n: int, starts: []i64, ends: []i64) -> int {
+	size := range_end - range_start
+	if size <= 0 || n <= 0 || len(starts) == 0 { return 0 }
+	starts[0] = range_start
+	k := 1
+	prev: i64 = range_start
+	buf: [4096]u8
+	for t := 1; t < n && k < len(starts); t += 1 {
+		guess := range_start + (size * i64(t)) / i64(n)
+		if guess <= prev || guess >= range_end { continue }
+		split: i64 = -1
+		off := guess
+		for off < range_end {
+			want := 4096
+			if rem := range_end - off; rem < i64(want) { want = int(rem) }
+			got := posix.pread(posix.FD(fd), raw_data(buf[:]), c.size_t(want), posix.off_t(off))
+			if got <= 0 { break }
+			for i := 0; i < int(got); i += 1 {
+				if buf[i] == '\n' { split = off + i64(i) + 1; break }
+			}
+			off += i64(got)
+			if split >= 0 { break }
+		}
+		if split > prev && split < range_end {
+			starts[k] = split
+			k += 1
+			prev = split
+		}
+	}
+	for i := 0; i < k; i += 1 {
+		ends[i] = starts[i + 1] if i + 1 < k else range_end
+	}
+	return k
 }
 
 // Split [0, size) into up to n non-empty line-aligned ranges.
@@ -2691,6 +2743,54 @@ pread_chunk :: proc(fd: c.int, cur_off: ^i64, end_off: i64, buf: []u8, carry: ^i
 	return buf[:limit], limit
 }
 
+// Call-free leaf kernels: no bl calls anywhere inside (skip/find_nl are
+// #force_inline, digit/hash/compare logic is inlined by hand), so the
+// hoisted v_fs/v_nl vectors stay in registers with zero spills. Each
+// returns (line_start, 1) at the first line it cannot handle fast; the
+// caller runs its original per-line slow path for that one line, then
+// resumes the leaf. acc/cnt/entry mutation is via pointer params.
+sum_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, field: int, fs: u8, acc: ^i64) -> (next_pos: int, status: int) #no_bounds_check {
+	v_fs_arr: [16]u8
+	for &x in v_fs_arr { x = fs }
+	v_fs := transmute(#simd[16]u8)v_fs_arr
+	v_nl: #simd[16]u8 = '\n'
+	pos := start_pos
+	for pos < limit {
+		cur := pos
+		missing := false
+		if field > 0 {
+			for f := 1; f < field; f += 1 {
+				cur = skip_field_simd(d, cur, v_fs, v_nl)
+				if d[cur] == '\n' { missing = true; break }
+				cur += 1
+			}
+		}
+		if missing { pos = cur + 1; continue }
+		if acc^ > 4000000000000000000 || acc^ < -4000000000000000000 { return pos, 1 }
+		p := cur
+		neg := false
+		b0 := d[p]
+		if b0 == '+' || b0 == '-' { neg = b0 == '-'; p += 1 }
+		dstart := p
+		v: u64 = 0
+		for {
+			dig := d[p] - '0'
+			if dig > 9 { break }
+			v = v * 10 + u64(dig)
+			p += 1
+		}
+		digits := p - dstart
+		end_b := d[p]
+		if digits == 0 || digits > 18 { return pos, 1 }
+		if end_b != '\n' && !(field > 0 && end_b == fs) { return pos, 1 }
+		iv: i64 = transmute(i64)(~v + 1) if neg else i64(v)
+		if neg && v == 0 { iv = 0 }
+		acc^ += iv
+		if end_b == '\n' { pos = p + 1 } else { pos = find_nl_simd(d, p, v_nl) + 1 }
+	}
+	return pos, 0
+}
+
 fast_sum_range :: proc(w: ^Awk_Worker) {
 	plan := w.plan
 	v_fs := simd_vec(w.fs)
@@ -2706,6 +2806,9 @@ fast_sum_range :: proc(w: ^Awk_Worker) {
 		d := raw_data(data)
 		pos := 0
 		for pos < limit {
+			npos, lstat := sum_chunk_leaf(d, pos, limit, plan.field, w.fs, &acc)
+			pos = npos
+			if lstat == 0 { break }
 			cur := pos
 			missing := false
 			if plan.field > 0 {
@@ -2721,7 +2824,7 @@ fast_sum_range :: proc(w: ^Awk_Worker) {
 			}
 			fe := cur
 			if plan.field == 0 {
-				fe = find_nl_simd(d, fe)
+				fe = find_nl_simd(d, fe, v_nl)
 			} else {
 				fe = skip_field_simd(d, fe, v_fs, v_nl)
 			}
@@ -2754,11 +2857,95 @@ fast_sum_range :: proc(w: ^Awk_Worker) {
 					need = true
 				}
 			}
-			pos = find_nl_simd(d, fe) + 1
+			pos = find_nl_simd(d, fe, v_nl) + 1
 		}
 	}
 	w.acc_i = acc
 	w.need_fallback = need
+}
+
+filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan, order: ^[32]int, norder: int, lit_lens: ^[32]int, lit_u32s: ^[32]u32, lit_ptrs: ^[32][^]u8, fs: u8, cnt: ^i64) -> (next_pos: int, status: int) #no_bounds_check {
+	v_fs_arr: [16]u8
+	for &x in v_fs_arr { x = fs }
+	v_fs := transmute(#simd[16]u8)v_fs_arr
+	v_nl: #simd[16]u8 = '\n'
+	pos := start_pos
+	for pos < limit {
+		cur := pos
+		cur_field := 1
+		pass := true
+		line_done := false
+		for oi in 0 ..< norder {
+			cmp := &plan.cmps[order^[oi]]
+			if line_done { return pos, 1 }
+			missing := false
+			for cur_field < cmp.field {
+				cur = skip_field_simd(d, cur, v_fs, v_nl)
+				if d[cur] == '\n' { missing = true; break }
+				cur += 1
+				cur_field += 1
+			}
+			if missing { return pos, 1 }
+			fe := skip_field_simd(d, cur, v_fs, v_nl)
+			cmp_pass := false
+			if cmp.is_num && cmp.lit_is_int {
+				pp := cur
+				neg2 := false
+				b02 := d[pp]
+				if b02 == '+' || b02 == '-' { neg2 = b02 == '-'; pp += 1 }
+				ds := pp
+				vv: u64 = 0
+				for {
+					dig2 := d[pp] - '0'
+					if dig2 > 9 { break }
+					vv = vv * 10 + u64(dig2)
+					pp += 1
+				}
+				digits2 := pp - ds
+				if digits2 > 0 && digits2 <= 18 && pp == fe {
+					iv2: i64 = transmute(i64)(~vv + 1) if neg2 else i64(vv)
+					if neg2 && vv == 0 { iv2 = 0 }
+					cc := 0
+					if iv2 < cmp.lit_i { cc = -1 } else if iv2 > cmp.lit_i { cc = 1 }
+					switch cmp.op {
+					case .EQ: cmp_pass = cc == 0
+					case .NE: cmp_pass = cc != 0
+					case .LT: cmp_pass = cc < 0
+					case .LE: cmp_pass = cc <= 0
+					case .GT: cmp_pass = cc > 0
+					case .GE: cmp_pass = cc >= 0
+					}
+				} else { return pos, 1 }
+			} else if !cmp.is_num && cmp.op == .EQ {
+				flen := fe - cur
+				lit_len := lit_lens^[oi]
+				if flen == lit_len {
+					if lit_len == 0 {
+						cmp_pass = true
+					} else if lit_len >= 4 {
+						if intrinsics.unaligned_load((^u32)(&d[cur])) == lit_u32s^[oi] {
+							cmp_pass = true
+							lp := lit_ptrs^[oi]
+							for j := 4; j < lit_len; j += 1 {
+								if d[cur + j] != lp[j] { cmp_pass = false; break }
+							}
+						}
+					} else if d[cur] == lit_ptrs^[oi][0] {
+						cmp_pass = true
+						lp := lit_ptrs^[oi]
+						for j := 1; j < flen; j += 1 {
+							if d[cur + j] != lp[j] { cmp_pass = false; break }
+						}
+					}
+				}
+			} else { return pos, 1 }
+			if !cmp_pass { pass = false; cur = fe; break }
+			if d[fe] == '\n' { line_done = true; cur = fe } else { cur = fe + 1; cur_field = cmp.field + 1 }
+		}
+		if pass { cnt^ += plan.delta }
+		pos = find_nl_simd(d, cur, v_nl) + 1
+	}
+	return pos, 0
 }
 
 fast_filter_range :: proc(w: ^Awk_Worker) {
@@ -2779,6 +2966,22 @@ fast_filter_range :: proc(w: ^Awk_Worker) {
 			if plan.cmps[order[i]].field == 0 { sorted_ok = false }
 		}
 	}
+	// Per-sorted-position literal pre-extraction for the leaf kernel.
+	lit_lens: [32]int
+	lit_u32s: [32]u32
+	lit_ptrs: [32][^]u8
+	if norder <= 32 {
+		for oi in 0 ..< norder {
+			c := &plan.cmps[order[oi]]
+			if !c.is_num {
+				lit_lens[oi] = len(c.lit_s)
+				if len(c.lit_s) >= 4 {
+					lit_u32s[oi] = intrinsics.unaligned_load((^u32)(raw_data(transmute([]u8)c.lit_s)))
+				}
+				if len(c.lit_s) > 0 { lit_ptrs[oi] = raw_data(transmute([]u8)c.lit_s) }
+			}
+		}
+	}
 	cnt: i64 = 0
 	cur_off := w.start
 	carry := 0
@@ -2789,8 +2992,13 @@ fast_filter_range :: proc(w: ^Awk_Worker) {
 		d := raw_data(data)
 		pos := 0
 		for pos < limit {
+			if sorted_ok {
+				npos, lstat := filter_chunk_leaf(d, pos, limit, plan, &order, norder, &lit_lens, &lit_u32s, &lit_ptrs, w.fs, &cnt)
+				pos = npos
+				if lstat == 0 { break }
+			}
 			if !sorted_ok {
-				le := find_nl_simd(d, pos)
+				le := find_nl_simd(d, pos, v_nl)
 				pass := true
 				for ci in 0 ..< len(plan.cmps) {
 					cmp := &plan.cmps[ci]
@@ -2854,10 +3062,69 @@ fast_filter_range :: proc(w: ^Awk_Worker) {
 				}
 			}
 			if pass { cnt += plan.delta }
-			pos = find_nl_simd(d, cur) + 1
+			pos = find_nl_simd(d, cur, v_nl) + 1
 		}
 	}
 	w.cnt = cnt
+}
+
+freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field: int, fs: u8, entries: [^]FreqEntry, mask: u64, count: int, mru_idx: ^int) -> (next_pos: int, status: int) #no_bounds_check {
+	v_fs_arr: [16]u8
+	for &x in v_fs_arr { x = fs }
+	v_fs := transmute(#simd[16]u8)v_fs_arr
+	v_nl: #simd[16]u8 = '\n'
+	pos := start_pos
+	for pos < limit {
+		cur := pos
+		missing := false
+		if field > 0 {
+			for f := 1; f < field; f += 1 {
+				cur = skip_field_simd(d, cur, v_fs, v_nl)
+				if d[cur] == '\n' { missing = true; break }
+				cur += 1
+			}
+		}
+		if missing { return pos, 1 }
+		fe := cur
+		if field == 0 { fe = find_nl_simd(d, fe, v_nl) } else { fe = skip_field_simd(d, fe, v_fs, v_nl) }
+		klen := fe - cur
+		if klen > 8 { return pos, 1 }
+		if count * 10 > (int(mask) + 1) * 7 { return pos, 1 }
+		if cur + 8 > total { return pos, 1 }
+		word: u64 = 0
+		if klen == 8 {
+			word = intrinsics.unaligned_load((^u64)(&d[cur]))
+		} else if klen > 0 {
+			word = intrinsics.unaligned_load((^u64)(&d[cur])) & ((u64(1) << uint(klen * 8)) - 1)
+		}
+		h := (word ~ (u64(klen) * 0x9e3779b97f4a7c15)) * 0xff51afd7ed558ccd
+		h ~= h >> 33
+		h *= 0xff51afd7ed558ccd
+		h ~= h >> 33
+		hit := false
+		if mru_idx^ >= 0 {
+			me := &entries[mru_idx^]
+			if me.used && me.hash == h && me.key_word == word && len(me.key) == klen {
+				me.val += 1
+				hit = true
+			}
+		}
+		if !hit {
+			slot := int(h & mask)
+			for {
+				e := &entries[slot]
+				if !e.used { return pos, 1 }
+				if e.hash == h && e.key_word == word && len(e.key) == klen {
+					e.val += 1
+					mru_idx^ = slot
+					break
+				}
+				slot = int((u64(slot) + 1) & mask)
+			}
+		}
+		pos = find_nl_simd(d, fe, v_nl) + 1
+	}
+	return pos, 0
 }
 
 fast_freq_range :: proc(w: ^Awk_Worker) {
@@ -2865,6 +3132,7 @@ fast_freq_range :: proc(w: ^Awk_Worker) {
 	v_fs := simd_vec(w.fs)
 	v_nl := simd_vec('\n')
 	fm := &w.fm
+	mru_idx := -1
 	cur_off := w.start
 	carry := 0
 	for {
@@ -2874,6 +3142,10 @@ fast_freq_range :: proc(w: ^Awk_Worker) {
 		d := raw_data(data)
 		pos := 0
 		for pos < limit {
+			npos, lstat := freq_chunk_leaf(d, pos, limit, len(data), plan.field, w.fs, raw_data(w.fm.entries), u64(w.fm.cap - 1), w.fm.count, &mru_idx)
+			pos = npos
+			if lstat == 0 { break }
+			mru_idx = -1
 			cur := pos
 			missing := false
 			if plan.field > 0 {
@@ -2890,12 +3162,12 @@ fast_freq_range :: proc(w: ^Awk_Worker) {
 			}
 			fe := cur
 			if plan.field == 0 {
-				fe = find_nl_simd(d, fe)
+				fe = find_nl_simd(d, fe, v_nl)
 			} else {
 				fe = skip_field_simd(d, fe, v_fs, v_nl)
 			}
 			fm_inc(fm, string(data[cur:fe]))
-			pos = find_nl_simd(d, fe) + 1
+			pos = find_nl_simd(d, fe, v_nl) + 1
 		}
 	}
 }
@@ -2930,7 +3202,7 @@ fast_gsub_range :: proc(w: ^Awk_Worker) {
 			fe := cur
 			if !missing {
 				if plan.field == 0 {
-					fe = find_nl_simd(d, fe)
+					fe = find_nl_simd(d, fe, v_nl)
 				} else {
 					fe = skip_field_simd(d, fe, v_fs, v_nl)
 				}
@@ -2966,7 +3238,7 @@ fast_gsub_range :: proc(w: ^Awk_Worker) {
 			}
 			if fe > run_start { append(out, ..data[run_start:fe]) }
 			append(out, '\n')
-			pos = find_nl_simd(d, fe) + 1
+			pos = find_nl_simd(d, fe, v_nl) + 1
 		}
 	}
 }
@@ -2985,6 +3257,33 @@ awk_thread :: proc(t: ^thread.Thread) {
 	// QOS_CLASS_USER_INITIATED: keep workers on performance cores.
 	pthread_set_qos_class_self_np(0x19, 0)
 	awk_worker_run((^Awk_Worker)(t.data))
+}
+
+// Persistent gsub batch worker (spawned threads 1..3): waits for the
+// next generation, processes its sub-range, then counts done under mu.
+gsub_batch_thread :: proc(t: ^thread.Thread) {
+	pthread_set_qos_class_self_np(0x19, 0)
+	w := (^Awk_Worker)(t.data)
+	sh := w.gsub_sh
+	seen := 0
+	for {
+		sync.lock(&sh.mu)
+		for !sh.shutdown && sh.generation == seen {
+			sync.wait(&sh.cond, &sh.mu)
+		}
+		if sh.shutdown {
+			sync.unlock(&sh.mu)
+			return
+		}
+		seen = sh.generation
+		k := sh.k
+		sync.unlock(&sh.mu)
+		if w.gidx < k { fast_gsub_range(w) }
+		sync.lock(&sh.mu)
+		sh.done_count += 1
+		sync.signal(&sh.cond)
+		sync.unlock(&sh.mu)
+	}
 }
 
 // Worker 0 runs on the calling thread; workers 1..<k on fresh threads.
@@ -3093,6 +3392,11 @@ run_fast_sum :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_
 				d := raw_data(data)
 				pos := 0
 				for pos < limit {
+					if !is_float {
+						npos, lstat := sum_chunk_leaf(d, pos, limit, plan.field, fs, &acc_i)
+						pos = npos
+						if lstat == 0 { break }
+					}
 					cur := pos
 					missing := false
 					if plan.field == 0 {
@@ -3152,7 +3456,7 @@ run_fast_sum :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_
 						// Fallback: field slice cur..fe via first fs/nl.
 						fe = cur
 						if plan.field == 0 {
-							fe = find_nl_simd(d, fe)
+							fe = find_nl_simd(d, fe, v_nl)
 						} else {
 							fe = skip_field_simd(d, fe, v_fs, v_nl)
 						}
@@ -3177,7 +3481,7 @@ run_fast_sum :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_
 						end_b = d[p]
 					}
 					if end_b != '\n' {
-						p = find_nl_simd(d, p)
+						p = find_nl_simd(d, p, v_nl)
 					}
 					pos = p + 1
 				}
@@ -3267,8 +3571,13 @@ run_fast_filter :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #
 				d := raw_data(data)
 				pos := 0
 				for pos < limit {
+					if sorted_ok {
+						npos, lstat := filter_chunk_leaf(d, pos, limit, plan, &order, norder, &lit_lens, &lit_u32s, &lit_ptrs, fs, &count)
+						pos = npos
+						if lstat == 0 { break }
+					}
 					if !sorted_ok {
-						le := find_nl_simd(d, pos)
+						le := find_nl_simd(d, pos, v_nl)
 						pass := true
 						for ci in 0..<len(plan.cmps) {
 							cmp := &plan.cmps[ci]
@@ -3388,7 +3697,7 @@ run_fast_filter :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #
 						}
 					}
 					if pass { count += plan.delta }
-					cur = find_nl_simd(d, cur)
+					cur = find_nl_simd(d, cur, v_nl)
 					pos = cur + 1
 				}
 			}
@@ -3444,6 +3753,9 @@ run_fast_freq :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 				d := raw_data(data)
 				pos := 0
 				for pos < limit {
+					npos, lstat := freq_chunk_leaf(d, pos, limit, len(data), plan.field, fs, entries, mask, fm.count, &mru_slot)
+					pos = npos
+					if lstat == 0 { break }
 					cur := pos
 					missing := false
 					if plan.field > 0 {
@@ -3463,7 +3775,7 @@ run_fast_freq :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 					}
 					fe := cur
 					if plan.field == 0 {
-						fe = find_nl_simd(d, fe)
+						fe = find_nl_simd(d, fe, v_nl)
 					} else {
 						fe = skip_field_simd(d, fe, v_fs, v_nl)
 					}
@@ -3532,7 +3844,7 @@ run_fast_freq :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 							}
 						}
 					}
-					fe = find_nl_simd(d, fe)
+					fe = find_nl_simd(d, fe, v_nl)
 					pos = fe + 1
 				}
 			}
@@ -3541,38 +3853,83 @@ run_fast_freq :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 }
 
 run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_bounds_check {
+		resume_off: i64 = -1
 		if pfd, psize, pok := can_parallel_file(inputs); pok {
-			pstarts: [4]i64
-			pends: [4]i64
-			pk := split_file_lines(pfd, psize, 4, pstarts[:], pends[:])
-			if pk > 1 {
-				pworkers := make([]Awk_Worker, pk)
-				for i in 0 ..< pk {
-					pworkers[i].fd = pfd
-					pworkers[i].start = pstarts[i]
-					pworkers[i].end = pends[i]
-					pworkers[i].plan = plan
-					pworkers[i].fs = fs
-					reserve(&pworkers[i].out, int((pends[i] - pstarts[i]) / 2))
+			// Batched 4-thread waves over 1 MiB macro-batches: each
+			// worker only buffers its ~256 KiB sub-range output, and
+			// finished waves are flushed in order before the next.
+			sh: Gsub_Batch_Shared
+			pworkers := make([]Awk_Worker, 4)
+			for i in 0 ..< 4 {
+				pworkers[i].fd = pfd
+				pworkers[i].plan = plan
+				pworkers[i].fs = fs
+				pworkers[i].gidx = i
+				pworkers[i].gsub_sh = &sh
+				reserve(&pworkers[i].out, 1 << 18)
+			}
+			threads := make([]^thread.Thread, 3)
+			for &t, i in threads {
+				t = thread.create(gsub_batch_thread)
+				t.data = rawptr(&pworkers[i + 1])
+				thread.start(t)
+			}
+			batch_start: i64 = 0
+			for batch_start < psize {
+				batch_end := batch_start + (1 << 20)
+				if batch_end > psize { batch_end = psize }
+				k := split_file_lines_in(pfd, batch_start, batch_end, 4, sh.sub_s[:], sh.sub_e[:])
+				if k == 0 { resume_off = batch_start; break }
+				sh.k = k
+				for i in 0 ..< k {
+					pworkers[i].start = sh.sub_s[i]
+					pworkers[i].end = sh.sub_e[i]
+					pworkers[i].need_fallback = false
 				}
-				run_awks(pworkers)
-				pneed_fb := false
-				for i in 0 ..< pk {
-					if pworkers[i].need_fallback { pneed_fb = true }
+				sync.lock(&sh.mu)
+				sh.generation += 1
+				sync.broadcast(&sh.cond)
+				sync.unlock(&sh.mu)
+				fast_gsub_range(&pworkers[0])
+				sync.lock(&sh.mu)
+				for sh.done_count < 3 { sync.wait(&sh.cond, &sh.mu) }
+				sh.done_count = 0
+				sync.unlock(&sh.mu)
+				first_fb := -1
+				for i in 0 ..< k {
+					if pworkers[i].need_fallback { first_fb = i; break }
 				}
-				if !pneed_fb {
-					for i in 0 ..< pk {
+				if first_fb >= 0 {
+					for i in 0 ..< first_fb {
 						if len(pworkers[i].out) > 0 { out_write(pworkers[i].out[:]) }
 					}
-					exec_end_rules(it)
-					for i in 0 ..< pk { delete(pworkers[i].out) }
-					delete(pworkers)
-					return
+					resume_off = sh.sub_s[first_fb]
+					break
 				}
-				// Overlong line: nothing emitted yet; replay 1T below.
-				for i in 0 ..< pk { delete(pworkers[i].out) }
-				delete(pworkers)
+				for i in 0 ..< k {
+					if len(pworkers[i].out) > 0 { out_write(pworkers[i].out[:]) }
+					clear(&pworkers[i].out)
+				}
+				batch_start = batch_end
 			}
+			sync.lock(&sh.mu)
+			sh.shutdown = true
+			sync.broadcast(&sh.cond)
+			sync.unlock(&sh.mu)
+			for t in threads {
+				thread.join(t)
+				thread.destroy(t)
+			}
+			delete(threads)
+			for i in 0 ..< 4 { delete(pworkers[i].out) }
+			delete(pworkers)
+			if resume_off < 0 {
+				exec_end_rules(it)
+				return
+			}
+			// Worker fallback: earlier sub-ranges already flushed;
+			// seek to the first fallback range and let 1T finish.
+			_ = posix.lseek(posix.FD(pfd), posix.off_t(resume_off), .SET)
 		}
 	needle := plan.needle
 		repl := plan.repl
@@ -3618,7 +3975,7 @@ run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 					fe := cur
 					if !missing {
 						if plan.field == 0 {
-							fe = find_nl_simd(d, fe)
+							fe = find_nl_simd(d, fe, v_nl)
 						} else {
 							fe = skip_field_simd(d, fe, v_fs, v_nl)
 						}
@@ -3774,7 +4131,7 @@ run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 						out_byte('\n')
 						out_n = g_out.n
 					}
-					fe = find_nl_simd(d, fe)
+					fe = find_nl_simd(d, fe, v_nl)
 					pos = fe + 1
 				}
 			}

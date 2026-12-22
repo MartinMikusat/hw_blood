@@ -161,29 +161,26 @@ Record :: struct {
 	from:      int, // stream_buf offset of the line start, or -1 in whole mode
 }
 
-find_byte_simd :: proc(d: []u8, b: u8) -> int {
+find_byte_simd :: proc(d: []u8, b: u8) -> int #no_bounds_check {
+	n := len(d)
+	p := raw_data(d)
 	i := 0
 	needle := cast(#simd[16]u8)b
-	for i + 64 <= len(d) {
-		p := ([^]#simd[16]u8)(raw_data(d[i:]))
-		a := simd.lanes_eq(intrinsics.unaligned_load(&p[0]), needle)
-		b1 := simd.lanes_eq(intrinsics.unaligned_load(&p[1]), needle)
-		c := simd.lanes_eq(intrinsics.unaligned_load(&p[2]), needle)
-		e := simd.lanes_eq(intrinsics.unaligned_load(&p[3]), needle)
-		if simd.reduce_or(simd.bit_or(simd.bit_or(a, b1), simd.bit_or(c, e))) != 0 {
-			break
+	for ; i + 16 <= n; i += 16 {
+		v := intrinsics.unaligned_load((^#simd[16]u8)(&p[i]))
+		eq := simd.lanes_eq(v, needle)
+		w := transmute(#simd[2]u64)eq
+		lo := simd.extract(w, 0)
+		if lo != 0 {
+			return i + int(intrinsics.count_trailing_zeros(lo) >> 3)
 		}
-		i += 64
-	}
-	for i + 16 <= len(d) {
-		v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(d[i:])))
-		if simd.reduce_or(simd.lanes_eq(v, needle)) != 0 {
-			break
+		hi := simd.extract(w, 1)
+		if hi != 0 {
+			return i + 8 + int(intrinsics.count_trailing_zeros(hi) >> 3)
 		}
-		i += 16
 	}
-	for ; i < len(d); i += 1 {
-		if d[i] == b {
+	for ; i < n; i += 1 {
+		if p[i] == b {
 			return i
 		}
 	}
@@ -552,6 +549,7 @@ fast_canonical_val :: proc(d: []u8, pos: int, depth: int) -> int #no_bounds_chec
 	}
 	if c == '{' {
 		keys: [16]string
+		bloom: u64 = 0
 		n := 0
 		j := pos + 1
 		if j < len(d) && p[j] == '}' {
@@ -566,14 +564,21 @@ fast_canonical_val :: proc(d: []u8, pos: int, depth: int) -> int #no_bounds_chec
 				return -1
 			}
 			key := string(d[j + 1:k - 1])
-			for seen in keys[:n] {
-				if len(seen) == len(key) && (len(key) == 0 || seen[0] == key[0]) && seen == key {
-					return -1
+			kl := len(key)
+			k0: u8 = kl > 0 ? key[0] : 0
+			klast: u8 = kl > 0 ? key[kl - 1] : 0
+			bit := u64(1) << ((u64(kl) * 31 + u64(k0) * 17 + u64(klast)) & 63)
+			if (bloom & bit) != 0 {
+				for seen in keys[:n] {
+					if len(seen) == len(key) && (len(key) == 0 || seen[0] == key[0]) && seen == key {
+						return -1
+					}
 				}
 			}
 			if n == len(keys) {
 				return -1
 			}
+			bloom |= bit
 			keys[n] = key
 			n += 1
 			e := fast_canonical_val(d, k + 1, depth + 1)
@@ -709,6 +714,7 @@ fast_fields :: proc(d: []u8, names: []string, spans: []string, strict: bool) -> 
 		s = ""
 	}
 	keys: [24]string = --- // only keys[:count] is read
+	bloom: u64 = 0
 	count := 0
 	j := 1
 	for {
@@ -727,11 +733,18 @@ fast_fields :: proc(d: []u8, names: []string, spans: []string, strict: bool) -> 
 			if count == len(keys) {
 				return false
 			}
-			for seen in keys[:count] {
-				if seen == key {
-					return false
+			kl := len(key)
+			k0: u8 = kl > 0 ? key[0] : 0
+			klast: u8 = kl > 0 ? key[kl - 1] : 0
+			bit := u64(1) << ((u64(kl) * 31 + u64(k0) * 17 + u64(klast)) & 63)
+			if (bloom & bit) != 0 {
+				for seen in keys[:count] {
+					if seen == key {
+						return false
+					}
 				}
 			}
+			bloom |= bit
 			keys[count] = key
 			count += 1
 		} else {
@@ -787,6 +800,88 @@ fast_fields :: proc(d: []u8, names: []string, spans: []string, strict: bool) -> 
 			return false
 		}
 		j += 1
+	}
+}
+
+// Leaf scanner for a single top-level field: mirrors fast_fields(d, [want],
+// spans, false) but skips unwanted nested objects with fast_skip_obj_flat
+// instead of parsing them key-by-key. ok=false takes the validating path.
+// Duplicate keys keep the last value, matching fast_fields/scan_record.
+fast_one_field_obj :: proc(d: []u8, want: string) -> (span: string, ok: bool) #no_bounds_check {
+	p := raw_data(d)
+	n := len(d)
+	if n < 2 || p[0] != '{' {
+		return "", false
+	}
+	wlen := len(want)
+	w0: u8 = wlen > 0 ? want[0] : 0
+	j := skip_ws(d, 1)
+	if j < n && p[j] == '}' {
+		return "", j == n - 1
+	}
+	for {
+		if j >= n || p[j] != '"' {
+			return "", false
+		}
+		k := fast_skip_key(d, j)
+		if k < 0 || k >= n {
+			return "", false
+		}
+		key := string(d[j + 1:k - 1])
+		klen := len(key)
+		is_want := klen == wlen && (klen == 0 || p[j + 1] == w0) && key == want
+		kk := k
+		if kk < n && p[kk] <= ' ' {
+			kk = skip_ws(d, kk)
+		}
+		if kk >= n || p[kk] != ':' {
+			return "", false
+		}
+		v := kk + 1
+		if v < n && p[v] <= ' ' {
+			v = skip_ws(d, v)
+		}
+		if v >= n {
+			return "", false
+		}
+		e := -1
+		if p[v] == '{' {
+			e = fast_skip_obj_flat(d, v)
+			if e < 0 {
+				return "", false
+			}
+		} else {
+			e = fast_skip_val(d, v, false)
+			if e < 0 {
+				return "", false
+			}
+		}
+		if is_want {
+			c := p[v]
+			if c != '"' && c != '{' && c != '[' {
+				if fast_canonical_val(d, v, 0) != e {
+					return "", false
+				}
+			}
+			span = string(d[v:e])
+		}
+		j = e
+		if j < n && p[j] <= ' ' {
+			j = skip_ws(d, j)
+		}
+		if j >= n {
+			return "", false
+		}
+		if p[j] == '}' {
+			return span, j == n - 1
+		}
+		if p[j] != ',' {
+			return "", false
+		}
+		j += 1
+		if j < n && p[j] <= ' ' {
+			j = skip_ws(d, j)
+		}
 	}
 }
 
@@ -904,7 +999,7 @@ scan_object_fields :: proc(obj: string, names: []string, spans: []string) {
 }
 
 // Field-only path lookup. ok = false means the general evaluator must decide (type error).
-lookup :: proc(obj: string, steps: []Step) -> (span: string, ok: bool) {
+lookup :: #force_no_inline proc(obj: string, steps: []Step) -> (span: string, ok: bool) {
 	span = obj
 	for s in steps {
 		if span == "" || span == "null" {
@@ -1315,10 +1410,14 @@ par_process_line :: proc(w: ^Par_Worker, raw: []u8) -> bool {
 	}
 	switch w.mode {
 	case MODE_GROUP:
-		if !fast_fields(d, w.names, w.spans1[:], false) {
+		if len(w.names) != 1 {
 			return false
 		}
-		span := w.spans1[0]
+		span, okf := fast_one_field_obj(d, w.names[0])
+		if !okf {
+			return false
+		}
+		w.spans1[0] = span
 		bk, bok := span_bucket(span)
 		if !bok {
 			return false
@@ -1610,7 +1709,8 @@ par_batched_all :: proc(fd: posix.FD, size: i64, mode: int, sp: ^Select_Plan, ro
 	sub_s: [4]i64
 	sub_e: [4]i64
 	for batch_start < size {
-		batch_end := min(size, batch_start + (1 << 20))
+		batch_step := i64(512 << 10) if mode == MODE_UPDATE else i64(1 << 20)
+		batch_end := min(size, batch_start + batch_step)
 		if batch_end < size {
 			batch_end = align_after_newline(fd, batch_end, size)
 		}
@@ -1739,7 +1839,7 @@ match_select :: proc(root: ^Node) -> bool {
 }
 
 // Predicate over a scalar span. known=false defers to the general path.
-eval_cond_span :: proc(span: string, cond: ^Node) -> (known, keep: bool) {
+eval_cond_span :: #force_no_inline proc(span: string, cond: ^Node) -> (known, keep: bool) {
 	if span != "" && (span[0] == '{' || span[0] == '[') {
 		return false, false
 	}
@@ -1855,6 +1955,7 @@ Select_Plan :: struct {
 	nobj:         int,
 	prefixes:     []string,
 	out_first:    [32]string,
+	out_lut:      [256]u8,
 	out_second:   [32]string,
 	out_nsteps:   [32]int,
 	out_rest:     [32][]Step,
@@ -1983,6 +2084,8 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 	cond_keep_now := false
 	skipped_after_false := false
 	cwant := sp.cwant
+	cwant_len := len(cwant)
+	cwant0: u8 = cwant_len > 0 ? cwant[0] : 0
 	nest_v := -1
 	nest_want := ""
 	nest_s := -1
@@ -2010,7 +2113,7 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 			if e < 0 {
 				return false
 			}
-			if len(cwant) == len(key) && (len(key) == 0 || key[0] == cwant[0]) && key == cwant {
+			if cwant_len == len(key) && (len(key) == 0 || key[0] == cwant0) && key == cwant {
 				val := string(d[v:e])
 				cond_set = true
 				cond_top = val
@@ -2048,35 +2151,43 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 				skipped_after_false = true
 			} else {
 				val := string(d[v:e])
-				for i in 0 ..< nobj {
-					want := sp.out_first[i]
-					if len(want) != len(key) || !(len(key) == 0 || key[0] == want[0]) || key != want {
-						continue
-					}
-					if sp.out_nsteps[i] == 1 {
-						sel.found[i] = val
-						sel.have[i] = true
-						sel.def[i] = false
-					} else if sp.out_nsteps[i] == 2 {
-						if len(val) == 0 || val[0] != '{' {
-							return false
+				slot: u8 = 255
+				if len(key) > 0 {
+					slot = sp.out_lut[key[0]]
+				}
+				lo_i := slot == 255 ? 0 : int(slot) - 1
+				hi_i := slot == 255 ? nobj : lo_i + 1
+				if slot != 0 {
+					for i in lo_i ..< hi_i {
+						want := sp.out_first[i]
+						if len(want) != len(key) || !(len(key) == 0 || key[0] == want[0]) || key != want {
+							continue
 						}
-						if v == nest_v && sp.out_second[i] == nest_want {
-							sel.found[i] = nest_s >= 0 ? string(d[nest_s:nest_e]) : ""
-						} else {
-							ns, ne, _, nok := scan_nested_span(d, v, sp.out_second[i])
-							if !nok {
+						if sp.out_nsteps[i] == 1 {
+							sel.found[i] = val
+							sel.have[i] = true
+							sel.def[i] = false
+						} else if sp.out_nsteps[i] == 2 {
+							if len(val) == 0 || val[0] != '{' {
 								return false
 							}
-							nest_v, nest_want, nest_s, nest_e = v, sp.out_second[i], ns, ne
-							sel.found[i] = ns >= 0 ? string(d[ns:ne]) : ""
+							if v == nest_v && sp.out_second[i] == nest_want {
+								sel.found[i] = nest_s >= 0 ? string(d[nest_s:nest_e]) : ""
+							} else {
+								ns, ne, _, nok := scan_nested_span(d, v, sp.out_second[i])
+								if !nok {
+									return false
+								}
+								nest_v, nest_want, nest_s, nest_e = v, sp.out_second[i], ns, ne
+								sel.found[i] = ns >= 0 ? string(d[ns:ne]) : ""
+							}
+							sel.have[i] = true
+							sel.def[i] = false
+						} else {
+							sel.top[i] = val
+							sel.def[i] = true
+							sel.have[i] = false
 						}
-						sel.have[i] = true
-						sel.def[i] = false
-					} else {
-						sel.top[i] = val
-						sel.def[i] = true
-						sel.have[i] = false
 					}
 				}
 			}
@@ -2202,6 +2313,22 @@ plan_select :: proc(s: ^Stream, root: ^Node) {
 		}
 		if len(p.steps) >= 2 {
 			sp.out_second[i] = p.steps[1].name
+		}
+	}
+	for i in 0 ..< sp.nobj {
+		if i >= 32 {
+			break
+		}
+		f := sp.out_first[i]
+		if len(f) == 0 {
+			sp.out_lut[0] = 255
+			continue
+		}
+		b := f[0]
+		if sp.out_lut[b] == 0 {
+			sp.out_lut[b] = u8(i + 1)
+		} else if sp.out_lut[b] != 255 {
+			sp.out_lut[b] = 255
 		}
 	}
 	if prefixes_ok {
@@ -2727,8 +2854,19 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 	rec_spans := bucket_ok ? spans[:1] : spans
 	if !skip_loop {
 	for {
-		record := next_record(s, rec_names, rec_spans, .Fields) or_break
+		record := next_record(s, rec_names, rec_spans, bucket_ok ? .Raw : .Fields) or_break
 		rec := string(record.text)
+		if bucket_ok {
+			if fspan, fok := fast_one_field_obj(record.text, names[0]); fok {
+				spans[0] = fspan
+			} else {
+				canonical := false
+				m, vok := scan_record(record.text, rec_names, rec_spans, &canonical, false)
+				if !vok || m != len(record.text) {
+					return false
+				}
+			}
+		}
 		span, ok := resolve(rec, spans[0], key_steps)
 		if bucket_ok && ok {
 			if bk, bok := span_bucket(span); bok {

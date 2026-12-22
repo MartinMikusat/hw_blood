@@ -776,8 +776,9 @@ Worker :: struct #align(128) {
 	file_buf:    [dynamic]u8,
 	sub_tasks:   [dynamic]Task,
 	raw_buf:     []u8,
-	rel_arena:     []u8,
-	rel_arena_pos: int,
+	rel_arena:      []u8,
+	rel_arena_pos:  int,
+	rel_arena_next: int,
 	nfa_seen_cur: []bool,
 	nfa_seen_nxt: []bool,
 	nfa_clist:   [dynamic]int,
@@ -786,9 +787,12 @@ Worker :: struct #align(128) {
 worker_clone_rel :: proc(w: ^Worker, b: []u8) -> string {
 	if len(b) == 0 { return "" }
 	if w.rel_arena_pos + len(b) > len(w.rel_arena) {
-		sz := max(65536, len(b))
+		sz := max(w.rel_arena_next, len(b))
 		w.rel_arena = make([]u8, sz)
 		w.rel_arena_pos = 0
+		if w.rel_arena_next < 65536 {
+			w.rel_arena_next = min(w.rel_arena_next * 2, 65536)
+		}
 	}
 	p := w.rel_arena_pos
 	copy(w.rel_arena[p:p + len(b)], b)
@@ -819,6 +823,7 @@ init_worker :: proc(w: ^Worker) {
 	reserve(&w.dir_buf, 4096)
 	reserve(&w.recs, 256)
 	reserve(&w.rel_scratch, 1024)
+	w.rel_arena_next = 8192
 	reserve(&w.path_scratch, 1024)
 	reserve(&w.tmp_scratch, 256)
 	reserve(&w.file_buf, 16384)
@@ -1226,6 +1231,12 @@ process_dir :: proc(w: ^Worker, task: Task) {
 
 	if g_cfg.no_ignore {
 		entry_depth_fast := task.depth + 1
+		clear(&w.rel_scratch)
+		if len(task.rel) > 0 {
+			append(&w.rel_scratch, ..bytes_of(task.rel))
+			append(&w.rel_scratch, '/')
+		}
+		rel_base_fast := len(w.rel_scratch)
 		base: i64 = 0
 		for {
 			n := int(getdirentries64(fd, rawptr(&raw_buf[0]), c.size_t(len(raw_buf)), &base))
@@ -1248,14 +1259,12 @@ process_dir :: proc(w: ^Worker, task: Task) {
 				if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 				if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
 				if g_cfg.max_depth > 0 && entry_depth_fast > g_cfg.max_depth { continue }
+				if !is_dir && (!type_ok(objtype) || !ext_ok(name, false)) { continue }
+				if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, name, name) { continue }
 				child_rel := name
 				built_rel := false
 				if len(g_cfg.exclude_rules) > 0 || g_cfg.full_path || (g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) {
-					clear(&w.rel_scratch)
-					if len(task.rel) > 0 {
-						append(&w.rel_scratch, ..bytes_of(task.rel))
-						append(&w.rel_scratch, '/')
-					}
+					non_zero_resize(&w.rel_scratch, rel_base_fast)
 					append(&w.rel_scratch, ..name)
 					child_rel = w.rel_scratch[:]
 					built_rel = true
@@ -1269,11 +1278,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 				if is_dir && (g_cfg.max_depth == 0 || entry_depth_fast < g_cfg.max_depth) {
 					child_fd := try_child_fd(fd, cast(cstring)(&raw_buf[name_off]))
 					if !built_rel {
-						clear(&w.rel_scratch)
-						if len(task.rel) > 0 {
-							append(&w.rel_scratch, ..bytes_of(task.rel))
-							append(&w.rel_scratch, '/')
-						}
+						non_zero_resize(&w.rel_scratch, rel_base_fast)
 						append(&w.rel_scratch, ..name)
 						child_rel = w.rel_scratch[:]
 					}
@@ -1320,6 +1325,12 @@ process_dir :: proc(w: ^Worker, task: Task) {
 			chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
 		}
 		entry_depth := task.depth + 1
+		clear(&w.rel_scratch)
+		if len(task.rel) > 0 {
+			append(&w.rel_scratch, ..bytes_of(task.rel))
+			append(&w.rel_scratch, '/')
+		}
+		rel_base := len(w.rel_scratch)
 		off = 0
 		for off + 21 <= n1 {
 			old_off := off
@@ -1338,11 +1349,9 @@ process_dir :: proc(w: ^Worker, task: Task) {
 			if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 			if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
 			if g_cfg.max_depth > 0 && entry_depth > g_cfg.max_depth { continue }
-			clear(&w.rel_scratch)
-			if len(task.rel) > 0 {
-				append(&w.rel_scratch, ..bytes_of(task.rel))
-				append(&w.rel_scratch, '/')
-			}
+			if !is_dir && (!type_ok(objtype) || !ext_ok(name, false)) { continue }
+			if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, name, name) { continue }
+			non_zero_resize(&w.rel_scratch, rel_base)
 			append(&w.rel_scratch, ..name)
 			child_rel := w.rel_scratch[:]
 			if chain != nil {
@@ -1387,6 +1396,12 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
 	}
 	entry_depth := task.depth + 1
+	clear(&w.rel_scratch)
+	if len(task.rel) > 0 {
+		append(&w.rel_scratch, ..bytes_of(task.rel))
+		append(&w.rel_scratch, '/')
+	}
+	rel_base := len(w.rel_scratch)
 	for ri in 0 ..< len(w.recs) {
 		rec := &w.recs[ri]
 		name := w.dir_buf[rec.name_off:rec.name_off + rec.name_len]
@@ -1394,12 +1409,10 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 		if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
 		if g_cfg.max_depth > 0 && entry_depth > g_cfg.max_depth { continue }
+		if !is_dir && (!type_ok(rec.objtype) || !ext_ok(name, false)) { continue }
+		if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, name, name) { continue }
 		// child_rel scratch = task.rel + "/" + name (or name at root)
-		clear(&w.rel_scratch)
-		if len(task.rel) > 0 {
-			append(&w.rel_scratch, ..bytes_of(task.rel))
-			append(&w.rel_scratch, '/')
-		}
+		non_zero_resize(&w.rel_scratch, rel_base)
 		append(&w.rel_scratch, ..name)
 		child_rel := w.rel_scratch[:]
 		if chain != nil {

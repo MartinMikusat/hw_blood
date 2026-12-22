@@ -41,7 +41,7 @@ AT_FDCWD :: c.int(-2)
 CHUNK :: 256 * 1024
 FLUSH_AT :: 60000
 HEAD :: 65536
-BULK :: 65536
+BULK :: 16384
 
 Config :: struct {
 	pattern:       string,

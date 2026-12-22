@@ -124,7 +124,6 @@ Worker :: struct #align(128) {
 	symlinks:   i64,
 	dirs:       i64,
 	hardlinks:  [dynamic]Hardlink_Entry,
-	children:   [dynamic]cstring,
 	name_arena: [dynamic]u8,
 	offsets:    [dynamic]int,
 	spill:      [dynamic]Work_Item,
@@ -143,19 +142,6 @@ dup_cstring :: proc(s: string) -> cstring {
 
 free_cstring :: proc(s: cstring) {
 	free(cast(rawptr)s)
-}
-
-join_path_raw :: proc(parent: cstring, name_ptr: rawptr, name_len: int) -> cstring {
-	plen := int(strlen(parent))
-	total := plen + 1 + name_len
-	buf := cast([^]u8)malloc(c.size_t(total + 1))
-	mem.copy(rawptr(buf), rawptr(parent), plen)
-	buf[plen] = '/'
-	if name_len > 0 {
-		mem.copy(cast(rawptr)(uintptr(buf) + uintptr(plen + 1)), name_ptr, name_len)
-	}
-	buf[total] = 0
-	return cast(cstring)buf
 }
 
 MAX_QUEUED_FDS :: 1024
@@ -878,7 +864,8 @@ main :: proc() {
 	workers := make([]Worker, num)
 	for i := 0; i < num; i += 1 {
 		workers[i].shared = &shared
-		workers[i].buf = make([]u8, 131072)
+		buf, _ := mem.alloc_bytes_non_zeroed(131072)
+		workers[i].buf = buf
 		reserve(&workers[i].name_arena, 16384)
 	}
 
