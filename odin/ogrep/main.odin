@@ -122,7 +122,15 @@ flush_output :: proc(w: ^Worker) {
 	for off < len(w.out) {
 		rem := len(w.out) - off
 		n := sys_write(1, &w.out[off], c.size_t(rem))
-		if n <= 0 {
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
+			break
+		}
+		if n == 0 {
+			sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
 			break
 		}
 		off += n
@@ -335,6 +343,23 @@ search_gzip :: proc(w: ^Worker, fd: c.int, path, prefix: string) {
 			}
 		} else if ret != Z_OK && ret != Z_BUF_ERROR {
 			io_error = true
+			if produced > 0 {
+				// Process complete lines already produced before reporting.
+				eused := carry + produced
+				suppress := first && !cfg.text && is_binary(w.data[:min(eused, 8192)])
+				if !suppress {
+					eend := 0
+					for i := eused; i > 0; i -= 1 {
+						if w.data[i - 1] == '\n' {
+							eend = i
+							break
+						}
+					}
+					if eend > 0 {
+						total += matcher_search_lines(&w.matcher, w.data[:eend], prefix, &w.out, cfg.count, cfg.files_only)
+					}
+				}
+			}
 			break
 		} else if produced == 0 && in_off == in_len {
 			if eof {
@@ -355,6 +380,7 @@ search_gzip :: proc(w: ^Worker, fd: c.int, path, prefix: string) {
 			}
 			continue
 		}
+		was_first := first
 		if first {
 			if !cfg.text && !done && used < 8192 {
 				// Gather enough decompressed bytes before the binary check.
@@ -369,8 +395,20 @@ search_gzip :: proc(w: ^Worker, fd: c.int, path, prefix: string) {
 
 		end := used
 		if !done {
-			for end > 0 && w.data[end - 1] != '\n' {
-				end -= 1
+			// w.data[:carry] holds no '\n' once the first block has run,
+			// so only the newly produced slice needs scanning; this keeps
+			// a huge single-line .gz linear instead of quadratic. The
+			// first block may leave '\n's in carry, so scan from 0 then.
+			lo := carry
+			if was_first {
+				lo = 0
+			}
+			end = 0
+			for i := used; i > lo; i -= 1 {
+				if w.data[i - 1] == '\n' {
+					end = i
+					break
+				}
 			}
 		}
 		if end > 0 {

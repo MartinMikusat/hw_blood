@@ -84,7 +84,7 @@ ignore_glob :: proc(p, s: string) -> bool {
 				return false
 			}
 			i := 1
-			negate := i < len(p) && (p[i] == '!' || p[i] == '^')
+			negate := i < len(p) && p[i] == '!'
 			if negate {
 				i += 1
 			}
@@ -142,7 +142,23 @@ ignore_add_file :: proc(w: ^Worker, node: ^Ignore, dir, name: string) {
 	// Rules slice into text, which lives until exit.
 	text := strings.clone(string(data))
 	for line in strings.split_lines_iterator(&text) {
-		s := strings.trim_right(line, " \t\r")
+		s := strings.trim_right(line, "\r")
+		// Trailing spaces/tabs are stripped unless escaped by an odd
+		// number of backslashes; "\ " then becomes a literal space.
+		for len(s) > 0 && (s[len(s) - 1] == ' ' || s[len(s) - 1] == '\t') {
+			slashes := 0
+			for i := len(s) - 2; i >= 0 && s[i] == '\\'; i -= 1 {
+				slashes += 1
+			}
+			if slashes % 2 == 1 {
+				break
+			}
+			s = s[:len(s) - 1]
+		}
+		if strings.contains(s, "\\ ") {
+			unescaped, _ := strings.replace_all(s, "\\ ", " ")
+			s = unescaped
+		}
 		if s == "" || s[0] == '#' {
 			continue
 		}
@@ -187,7 +203,7 @@ ignore_match :: proc(node: ^Ignore, path, name: string, is_dir: bool) -> bool {
 			case .Exact:
 				matched = target == r.lit
 			case .Suffix:
-				matched = len(target) >= len(r.lit) && target[len(target) - len(r.lit):] == r.lit
+				matched = len(target) >= len(r.lit) && target[len(target) - len(r.lit):] == r.lit && (!r.anchored || strings.index_byte(target[:len(target) - len(r.lit)], '/') < 0)
 			case .Prefix:
 				matched = len(target) >= len(r.lit) && target[:len(r.lit)] == r.lit && strings.index_byte(target[len(r.lit):], '/') < 0
 			case .Glob:
@@ -238,9 +254,10 @@ Queue :: struct #align(128) {
 	pending: int, // queued plus in progress
 	_pad0:   [128]u8,
 	// Atomic hints read without the lock, on their own cache line.
-	queued:  int,
-	waiting: int,
-	_pad1:   [128]u8,
+	queued:         int,
+	waiting:        int,
+	open_batch_fds: i32,
+	_pad1:          [128]u8,
 }
 
 queue: Queue
@@ -374,6 +391,7 @@ walk_batch :: proc(w: ^Worker, batch: ^Dir_Batch, chunk: int) {
 	}
 	if sync.atomic_sub(&batch.remaining, 1) == 1 {
 		sys_close(batch.dirfd)
+		sync.atomic_sub(&queue.open_batch_fds, 1)
 		delete(batch.dir_prefix)
 		delete(batch.names)
 		delete(batch.offs)
@@ -384,6 +402,21 @@ walk_batch :: proc(w: ^Worker, batch: ^Dir_Batch, chunk: int) {
 // Takes ownership of dirfd and of the files in w.entries (more than BATCH_FILES).
 // Publishes every chunk but the first, which runs on this worker.
 walk_split :: proc(w: ^Worker, dirfd: c.int, dir_prefix: string) {
+	if sync.atomic_load_explicit(&queue.open_batch_fds, .Relaxed) >= 1024 {
+		// Too many queued batches already hold dirfds: search this
+		// directory's files sequentially on the already-open fd.
+		base := len(dir_prefix)
+		for e in w.entries {
+			resize(&w.path, base)
+			append(&w.path, string(w.names[e.off:][:e.len]))
+			append(&w.path, 0)
+			path := string(w.path[:len(w.path) - 1])
+			search_file_at(w, dirfd, cstring(raw_data(w.path[base:])), path, true)
+		}
+		sys_close(dirfd)
+		return
+	}
+	sync.atomic_add(&queue.open_batch_fds, 1)
 	batch := new(Dir_Batch)
 	batch.dir_prefix = strings.clone(dir_prefix)
 	batch.dirfd = dirfd
@@ -507,11 +540,11 @@ walk_dir :: proc(w: ^Worker, job: Job) {
 		if seen_gitignore {
 			ignore_add_file(w, node, job.path, ".gitignore")
 		}
-		if seen_ignore {
-			ignore_add_file(w, node, job.path, ".ignore")
-		}
 		if seen_rgignore {
 			ignore_add_file(w, node, job.path, ".rgignore")
+		}
+		if seen_ignore {
+			ignore_add_file(w, node, job.path, ".ignore")
 		}
 		ignore = node
 	}

@@ -278,7 +278,14 @@ skip_value :: proc(d: []u8, i: int, canonical: ^bool, depth := 0) -> (end: int, 
 
 // d must hold input already accepted by skip_value.
 parse_valid :: proc(d: []u8, i: ^int) -> Value {
+	if i^ < 0 || i^ >= len(d) {
+		i^ = len(d)
+		return Value{}
+	}
 	i^ = skip_ws(d, i^)
+	if i^ >= len(d) {
+		return Value{}
+	}
 	start := i^
 	plain := true
 	switch d[start] {
@@ -288,34 +295,58 @@ parse_valid :: proc(d: []u8, i: ^int) -> Value {
 	case '[':
 		base := len(scratch_vals)
 		i^ = skip_ws(d, start + 1)
-		for d[i^] != ']' {
+		for i^ < len(d) && d[i^] != ']' {
+			before := i^
 			v := parse_valid(d, i)
 			append(&scratch_vals, v)
 			i^ = skip_ws(d, i^)
+			if i^ >= len(d) {
+				break
+			}
 			if d[i^] == ',' {
 				i^ = skip_ws(d, i^ + 1)
 			}
+			if i^ <= before {
+				i^ = len(d)
+				break
+			}
 		}
-		i^ += 1
+		if i^ < len(d) {
+			i^ += 1
+		}
 		out := make_array(scratch_vals[base:])
 		resize(&scratch_vals, base)
 		return out
 	case '{':
 		base := len(scratch_mems)
 		i^ = skip_ws(d, start + 1)
-		for d[i^] != '}' {
+		for i^ < len(d) && d[i^] != '}' {
+			before := i^
 			k := i^
 			i^, _ = skip_string(d, k, &plain)
 			key := string(d[k:i^])
-			i^ = skip_ws(d, i^) + 1 // ':'
+			i^ = skip_ws(d, i^)
+			if i^ >= len(d) || d[i^] != ':' {
+				break
+			}
+			i^ += 1 // ':'
 			v := parse_valid(d, i)
 			put_member(base, key, v)
 			i^ = skip_ws(d, i^)
+			if i^ >= len(d) {
+				break
+			}
 			if d[i^] == ',' {
 				i^ = skip_ws(d, i^ + 1)
 			}
+			if i^ <= before {
+				i^ = len(d)
+				break
+			}
 		}
-		i^ += 1
+		if i^ < len(d) {
+			i^ += 1
+		}
 		out := make_object(scratch_mems[base:])
 		resize(&scratch_mems, base)
 		return out
@@ -364,9 +395,20 @@ parse_decimal :: proc(s: string) -> (f64, bool) {
 	return negative ? -n : n, digits > 0
 }
 
-parse_span :: proc(s: string) -> Value {
+parse_span_checked :: proc(s: string) -> (Value, bool) {
+	d := transmute([]u8)s
+	canonical := false
+	end, ok := skip_value(d, 0, &canonical)
+	if !ok || end != len(d) {
+		return Value{}, false
+	}
 	i := 0
-	return parse_valid(transmute([]u8)s, &i)
+	return parse_valid(d, &i), true
+}
+
+parse_span :: proc(s: string) -> Value {
+	v, _ := parse_span_checked(s)
+	return v
 }
 
 // === Section: Strings ===
@@ -460,7 +502,7 @@ key_equal :: proc(a, b: string) -> bool {
 
 write_json_string :: proc(raw: string) {
 	for i in 0 ..< len(raw) {
-		if raw[i] == '\\' || raw[i] == 0x7f {
+		if raw[i] == '\\' || raw[i] == 0x7f || raw[i] < 0x20 {
 			put(encode_string(decode_string(raw)))
 			return
 		}

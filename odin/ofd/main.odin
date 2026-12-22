@@ -55,7 +55,7 @@ O_RDONLY :: 0
 O_DIRECTORY :: 0x100000
 O_CLOEXEC :: 0x1000000
 _SC_NPROCESSORS_ONLN :: 58
-RLIMIT_NOFILE :: 7
+RLIMIT_NOFILE :: 8
 MAX_OPEN_FDS :: 128
 
 lower_ascii :: proc(b: u8) -> u8 {
@@ -112,7 +112,6 @@ lower_clone :: proc(src: []u8) -> []u8 {
 	for i in 0 ..< len(out) { out[i] = lower_ascii(out[i]) }
 	return out
 }
-str_clone_b :: proc(src: []u8) -> string { return transmute(string)clone_bytes(src) }
 
 // ---------- glob matcher (* ? ** [...] \) ----------
 glob_class_match :: proc(pat: []u8, start: int, ch: u8, ci: bool) -> (matched: bool, next_i: int, closed: bool) {
@@ -160,6 +159,9 @@ glob_match_rec :: proc(pat: []u8, pi_in: int, s: []u8, si_in: int, ci: bool) -> 
 				np = pi + 2
 				for np < len(pat) && pat[np] == '*' { np += 1 }
 				if np >= len(pat) { return true }
+				if np < len(pat) && pat[np] == '/' {
+					if glob_match_rec(pat, np + 1, s, si, ci) { return true }
+				}
 				for k := si; k <= len(s); k += 1 {
 					if glob_match_rec(pat, np, s, k, ci) { return true }
 				}
@@ -257,6 +259,7 @@ make_rule :: proc(raw_in: []u8) -> (rule: Ignore_Rule, ok: bool) {
 	if negated { raw = raw[1:] }
 	// cleaned copy: unescape "\ " and leading "\#"/"\!"
 	buf: [dynamic]u8
+	defer delete(buf)
 	reserve(&buf, len(raw) + 1)
 	for i := 0; i < len(raw); i += 1 {
 		if raw[i] == '\\' && i + 1 < len(raw) && (raw[i + 1] == ' ' || (i == 0 && (raw[i + 1] == '#' || raw[i + 1] == '!'))) {
@@ -589,6 +592,7 @@ rx_parse_repeat :: proc(c: ^Rx_Compiler) -> Rx_Frag {
 	case '{':
 		lo, hi, valid := rx_try_brace(c)
 		if !valid { return atom }
+		after := c.pos
 		if hi < lo { hi = lo }
 		if lo > 100 { lo = 100 }
 		if hi > 100 { hi = 100 }
@@ -609,6 +613,7 @@ rx_parse_repeat :: proc(c: ^Rx_Compiler) -> Rx_Frag {
 				result = rx_concat(c, result, rx_opt(c, rx_parse_atom(c)))
 			}
 		}
+		c.pos = after
 		return result
 	}
 	return atom
@@ -816,6 +821,7 @@ Shared :: struct {
 g_shared: Shared
 g_multi: bool
 g_nthreads: int
+g_had_error: i32
 
 init_worker :: proc(w: ^Worker) {
 	reserve(&w.out_buf, 16384)
@@ -840,7 +846,11 @@ write_all_stdout :: proc(data: []u8) {
 	for off < len(data) {
 		rem := len(data) - off
 		n := int(sys_write(1, rawptr(&data[off]), c.size_t(rem)))
-		if n <= 0 { break }
+		if n < 0 && posix.errno() == .EINTR { continue }
+		if n <= 0 {
+			sync.atomic_store_explicit(&g_had_error, i32(1), .Relaxed)
+			break
+		}
 		off += n
 	}
 }
@@ -850,9 +860,6 @@ flush_worker :: proc(w: ^Worker) {
 	write_all_stdout(w.out_buf[:])
 	if g_multi { sync.unlock(&g_shared.out_mutex) }
 	clear(&w.out_buf)
-}
-out_append :: proc(w: ^Worker, data: []u8) {
-	append(&w.out_buf, ..data)
 }
 raise_nofile :: proc() {
 	rl: Rlimit
@@ -935,12 +942,6 @@ read_named_file_at :: proc(w: ^Worker, dirfd: c.int, cname: cstring) -> (content
 	}
 	sys_close(fd)
 	return w.file_buf[:], true
-}
-path_exists_at :: proc(dirfd: c.int, cname: cstring) -> bool {
-	fd := sys_openat(dirfd, cname, O_RDONLY | O_CLOEXEC, 0)
-	if fd < 0 { return false }
-	sys_close(fd)
-	return true
 }
 path_exists_suffix :: proc(w: ^Worker, base_len: int, suffix: []u8) -> bool {
 	append(&w.path_scratch, ..suffix)
@@ -1232,6 +1233,8 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		}
 		base_len = len(w.path_scratch)
 		append(&w.path_scratch, u8(0))
+		// Full-path fallback when try_child_fd hit MAX_OPEN_FDS: not counted
+		// in open_fds, but bounded by in-flight tasks; never blocks on open_fds.
 		fd = sys_open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		non_zero_resize(&w.path_scratch, base_len)
 		if fd < 0 { return }
@@ -1605,10 +1608,10 @@ arg_fail :: proc(msg: string) -> ! {
 	err_write(msg)
 	os.exit(2)
 }
-arg_next_val :: proc(cur: string, has_eq: bool, args: []string, idx: ^int) -> string {
-	if has_eq { return cur }
-	if idx^ < len(args) { v := args[idx^]; idx^ += 1; return v }
-	return ""
+arg_next_val :: proc(cur: string, has_eq: bool, args: []string, idx: ^int) -> (string, bool) {
+	if has_eq { return cur, true }
+	if idx^ < len(args) { v := args[idx^]; idx^ += 1; return v, true }
+	return "", false
 }
 apply_extension :: proc(v: string) {
 	b := bytes_of(v)
@@ -1648,11 +1651,26 @@ parse_args :: proc() -> bool {
 			case "--fixed-strings": g_cfg.fixed_strings = true
 			case "--ignore-case": g_cfg.ci_explicit = 1
 			case "--case-sensitive": g_cfg.ci_explicit = 0
-			case "--extension": apply_extension(arg_next_val(val, has_eq, args, &i))
-			case "--type": apply_type(arg_next_val(val, has_eq, args, &i))
-			case "--threads": g_cfg.threads = atoi_b(bytes_of(arg_next_val(val, has_eq, args, &i)))
-			case "--max-depth": g_cfg.max_depth = atoi_b(bytes_of(arg_next_val(val, has_eq, args, &i)))
-			case "--exclude": append(&excludes_raw, arg_next_val(val, has_eq, args, &i))
+			case "--extension":
+				v, ok := arg_next_val(val, has_eq, args, &i)
+				if !ok { arg_fail("ofd: option requires an argument\n") }
+				apply_extension(v)
+			case "--type":
+				v, ok := arg_next_val(val, has_eq, args, &i)
+				if !ok { arg_fail("ofd: option requires an argument\n") }
+				apply_type(v)
+			case "--threads":
+				v, ok := arg_next_val(val, has_eq, args, &i)
+				if !ok { arg_fail("ofd: option requires an argument\n") }
+				g_cfg.threads = atoi_b(bytes_of(v))
+			case "--max-depth":
+				v, ok := arg_next_val(val, has_eq, args, &i)
+				if !ok { arg_fail("ofd: option requires an argument\n") }
+				g_cfg.max_depth = atoi_b(bytes_of(v))
+			case "--exclude":
+				v, ok := arg_next_val(val, has_eq, args, &i)
+				if !ok { arg_fail("ofd: option requires an argument\n") }
+				append(&excludes_raw, v)
 			case "--help": write_all_stdout(bytes_of(USAGE)); os.exit(0)
 			case "--version": write_all_stdout([]u8{'o', 'f', 'd', ' ', '0', '.', '1', '.', '0', '\n'}); os.exit(0)
 			case: arg_fail("ofd: unknown option\n")
@@ -1677,7 +1695,7 @@ parse_args :: proc() -> bool {
 				case 'V': write_all_stdout([]u8{'o', 'f', 'd', ' ', '0', '.', '1', '.', '0', '\n'}); os.exit(0)
 				case 'e', 't', 'j', 'd', 'E':
 					v := ""
-					if j < len(a) { v = a[j:]; j = len(a) } else if i < len(args) { v = args[i]; i += 1 }
+					if j < len(a) { v = a[j:]; j = len(a) } else if i < len(args) { v = args[i]; i += 1 } else { arg_fail("ofd: option requires an argument\n") }
 					switch ch {
 					case 'e': apply_extension(v)
 					case 't': apply_type(v)
@@ -1763,12 +1781,30 @@ parse_args :: proc() -> bool {
 main :: proc() {
 	raise_nofile()
 	if !parse_args() { os.exit(2) }
+	if g_cfg.explicit_root {
+		for root in g_cfg.roots {
+			path_buf: [dynamic]u8
+			defer delete(path_buf)
+			append(&path_buf, ..bytes_of(root.fs))
+			append(&path_buf, u8(0))
+			fd := sys_open(transmute(cstring)(rawptr(&path_buf[0])), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+			if fd < 0 {
+				err_write("ofd: cannot open root: ")
+				err_write(root.fs)
+				err_write("\n")
+				sync.atomic_store_explicit(&g_had_error, i32(1), .Relaxed)
+			} else {
+				sys_close(fd)
+			}
+		}
+	}
 	n := resolve_threads()
 	if n <= 1 {
 		run_single()
 	} else {
 		run_multi(n)
 	}
+	if sync.atomic_load_explicit(&g_had_error, .Relaxed) != 0 { os.exit(1) }
 }
 
 
