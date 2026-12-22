@@ -33,17 +33,42 @@ Mode :: enum {
 	Regex,
 }
 
+Inst_Op :: enum u8 {
+	Char, Match, Jmp, Split, Assert,
+}
+
+Inst :: struct {
+	op:     Inst_Op,
+	x, y:   int,
+	ch:     u8,
+	node:   ^Node,
+	assert: Node_Kind,
+}
+
 Matcher :: struct {
-	mode:  Mode,
-	fold:  bool,
-	lits:  [dynamic][]u8,
-	root:  ^Node,
-	nodes: [dynamic]^Node,
-	set:   ^Node, // backref prefilter class
-	k:     int,
-	az:    bool, // backref class is exactly [a-z]
-	caps: [10][2]int,
-	line:  []u8,
+	mode:          Mode,
+	fold:          bool,
+	lits:          [dynamic][]u8,
+	root:          ^Node,
+	nodes:         [dynamic]^Node,
+	set:           ^Node, // backref prefilter class
+	k:             int,
+	az:            bool, // backref class is exactly [a-z]
+	caps:          [10][2]int,
+	line:          []u8,
+	invert:        bool,
+	word:          bool,
+	line_number:   bool,
+	line_no_start: int,
+	steps:         int,
+	depth:         int,
+	// Thompson NFA (present only when the pattern has no backrefs/lookarounds
+	// and no wide sets); linear-time, so no catastrophic backtracking.
+	has_nfa:       bool,
+	prog:          [dynamic]Inst,
+	visited:       []int,
+	gen:           int,
+	clist, nlist:  [dynamic]int,
 }
 
 // === Section: Parser (parse_) ===
@@ -95,7 +120,9 @@ parse_class_escape :: proc(set: ^[256]bool, e: u8) -> bool {
 
 parse_escape_byte :: proc(p: ^Parser, e: u8) -> u8 {
 	switch e {
-	case 'n': return '\n'
+	case 'n':
+		p.ok = false // literal newline is not allowed in a line-oriented regex
+		return '\n'
 	case 't': return '\t'
 	case 'r': return '\r'
 	}
@@ -164,6 +191,9 @@ parse_quantifier :: proc(p: ^Parser, atom: ^Node) -> ^Node {
 			return atom
 		}
 		p.pos += 1
+		if hi >= 0 && hi < lo {
+			p.ok = false
+		}
 	case:
 		return atom
 	}
@@ -223,6 +253,10 @@ parse_atom :: proc(p: ^Parser) -> ^Node {
 		p.pos += 1
 		if n.kind == .Look && n.behind {
 			n.look_min, n.look_max = alts_byte_bounds(n.alts[:])
+			// PCRE2 requires a fixed-length lookbehind.
+			if n.look_max < 0 || n.look_min != n.look_max {
+				p.ok = false
+			}
 		}
 		return n
 	case '[':
@@ -257,6 +291,9 @@ parse_atom :: proc(p: ^Parser) -> ^Node {
 	}
 	n := parse_new(p, .Byte)
 	n.ch = c
+	if c == '\n' {
+		p.ok = false // literal newline is not allowed (no multiline mode)
+	}
 	// A quantifier applies to the whole UTF-8 character.
 	if c >= 0xc0 {
 		end := p.pos
@@ -290,6 +327,9 @@ parse_class :: proc(p: ^Parser) -> ^Node {
 	for p.pos < len(p.src) && (p.src[p.pos] != ']' || p.pos == start) {
 		c := p.src[p.pos]
 		p.pos += 1
+		if c == '\n' {
+			p.ok = false
+		}
 		if c == '[' && p.pos < len(p.src) && p.src[p.pos] == ':' {
 			p.ok = false // POSIX classes are unsupported
 		}
@@ -309,6 +349,9 @@ parse_class :: proc(p: ^Parser) -> ^Node {
 				hi = parse_escape_byte(p, p.src[p.pos])
 				p.pos += 1
 			}
+		}
+		if hi < c {
+			p.ok = false
 		}
 		for i := int(c); i <= int(hi); i += 1 {
 			n.set[i] = true
@@ -340,8 +383,30 @@ parse_fold_set :: proc(set: ^[256]bool) {
 
 // === Section: Compile (matcher_) ===
 
+pattern_has_literal_newline :: proc(pattern: string, fixed: bool) -> bool {
+	for i := 0; i < len(pattern); {
+		c := pattern[i]
+		if c == '\n' {
+			return true
+		}
+		if !fixed && c == '\\' && i + 1 < len(pattern) {
+			if pattern[i + 1] == 'n' {
+				return true
+			}
+			i += 2
+			continue
+		}
+		i += 1
+	}
+	return false
+}
+
 matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: Matcher, ok: bool) {
 	m.fold = ignore_case
+	m.line_no_start = 1
+	if pattern_has_literal_newline(pattern, fixed) {
+		return m, false
+	}
 	if fixed {
 		lit := make([]u8, len(pattern))
 		copy(lit, pattern)
@@ -373,6 +438,44 @@ matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: 
 			append(&m.lits, lit)
 		}
 		return m, true
+	}
+
+	// \b<literal>\b (the -w wrapping for a plain word) is a word-bounded
+	// literal search; handle it in the SIMD literal path, not via NFA asserts.
+	if len(root.alts) == 1 {
+		seq := root.alts[0][:]
+		if len(seq) >= 3 && seq[0].kind == .Word && seq[len(seq) - 1].kind == .Word {
+			lit: [dynamic]u8
+			word_lit := true
+			inner := seq[1:len(seq) - 1]
+			if len(inner) == 1 && inner[0].kind == .Group && len(inner[0].alts) == 1 {
+				for n in inner[0].alts[0] {
+					if n.kind != .Byte || n.ch == '\n' {
+						word_lit = false
+						break
+					}
+					append(&lit, n.ch)
+				}
+			} else {
+				for n in inner {
+					if n.kind != .Byte || n.ch == '\n' {
+						word_lit = false
+						break
+					}
+					append(&lit, n.ch)
+				}
+			}
+			if word_lit && len(lit) > 0 {
+				out := make([]u8, len(lit))
+				copy(out, lit[:])
+				append(&m.lits, out)
+				delete(lit)
+				m.mode = .Literals
+				m.word = true
+				return m, true
+			}
+			delete(lit)
+		}
 	}
 
 	// Line-oriented lookaround fast path: a positive literal lookbehind, a literal
@@ -439,6 +542,7 @@ matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: 
 
 	m.mode = .Regex
 	if len(root.alts) != 1 {
+		compile_nfa(&m)
 		return m, true
 	}
 	seq := root.alts[0][:]
@@ -486,6 +590,7 @@ matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: 
 		}
 		append(&m.lits, lit)
 	}
+	compile_nfa(&m)
 	return m, true
 }
 
@@ -502,6 +607,10 @@ matcher_destroy :: proc(m: ^Matcher) {
 	}
 	delete(m.nodes)
 	delete(m.lits)
+	delete(m.prog)
+	delete(m.visited)
+	delete(m.clist)
+	delete(m.nlist)
 }
 
 // === Section: Backtracker (bt_) ===
@@ -585,6 +694,12 @@ bt_repeat :: proc(m: ^Matcher, r: ^Node, count, pos: int, k: ^Cont) -> bool {
 }
 
 bt_group :: proc(m: ^Matcher, n: ^Node, pos: int, k: ^Cont) -> bool {
+	m.depth += 1
+	if m.depth > 1000 {
+		m.depth -= 1
+		return false
+	}
+	defer m.depth -= 1
 	for &alt in n.alts {
 		if bt_seq(m, alt[:], 0, pos, k) {
 			return true
@@ -671,6 +786,10 @@ bt_look :: proc(m: ^Matcher, n: ^Node, pos: int) -> bool {
 }
 
 bt_seq :: proc(m: ^Matcher, seq: []^Node, index, pos: int, k: ^Cont) -> bool {
+	m.steps += 1
+	if m.steps > 2000000 {
+		return false
+	}
 	i, pos := index, pos
 	for i < len(seq) {
 		n := seq[i]
@@ -769,8 +888,211 @@ bt_seq :: proc(m: ^Matcher, seq: []^Node, index, pos: int, k: ^Cont) -> bool {
 	return bt_resume(m, k, pos)
 }
 
+// === Section: Thompson NFA (nfa_) ===
+// Linear-time simulation for patterns without backrefs/lookarounds/wide sets,
+// so nested quantifiers cannot cause catastrophic backtracking.
+
+nfa_ok_node :: proc(n: ^Node) -> bool {
+	#partial switch n.kind {
+	case .Backref, .Look:
+		return false
+	case .Set:
+		return !n.wide
+	case .Group:
+		for &alt in n.alts {
+			for item in alt {
+				if !nfa_ok_node(item) {
+					return false
+				}
+			}
+		}
+	case .Repeat:
+		if n.min > 512 || (n.max >= 0 && n.max > 512) {
+			return false
+		}
+		return nfa_ok_node(n.child)
+	}
+	return true
+}
+
+nfa_emit :: proc(m: ^Matcher, inst: Inst) -> int {
+	append(&m.prog, inst)
+	return len(m.prog) - 1
+}
+
+nfa_compile_seq :: proc(m: ^Matcher, seq: []^Node) {
+	for n in seq {
+		nfa_compile_node(m, n)
+	}
+}
+
+nfa_compile_alts :: proc(m: ^Matcher, alts: [][dynamic]^Node) {
+	if len(alts) == 0 {
+		return
+	}
+	if len(alts) == 1 {
+		nfa_compile_seq(m, alts[0][:])
+		return
+	}
+	jmps: [dynamic]int
+	defer delete(jmps)
+	for alt, ai in alts {
+		if ai < len(alts) - 1 {
+			split := nfa_emit(m, Inst{op = .Split, x = len(m.prog) + 1, y = 0})
+			nfa_compile_seq(m, alt[:])
+			j := nfa_emit(m, Inst{op = .Jmp, x = 0})
+			append(&jmps, j)
+			m.prog[split].y = len(m.prog)
+		} else {
+			nfa_compile_seq(m, alt[:])
+		}
+	}
+	end := len(m.prog)
+	for j in jmps {
+		m.prog[j].x = end
+	}
+}
+
+nfa_compile_node :: proc(m: ^Matcher, n: ^Node) {
+	switch n.kind {
+	case .Byte, .Set:
+		nfa_emit(m, Inst{op = .Char, ch = n.ch, node = n})
+	case .Bol, .Eol, .Word, .Not_Word:
+		nfa_emit(m, Inst{op = .Assert, x = 0, assert = n.kind})
+	case .Group:
+		nfa_compile_alts(m, n.alts[:])
+	case .Repeat:
+		for _ in 0 ..< n.min {
+			nfa_compile_node(m, n.child)
+		}
+		if n.max < 0 {
+			split := nfa_emit(m, Inst{op = .Split, x = len(m.prog) + 1, y = 0})
+			nfa_compile_node(m, n.child)
+			nfa_emit(m, Inst{op = .Jmp, x = split})
+			m.prog[split].y = len(m.prog)
+		} else {
+			for _ in 0 ..< (n.max - n.min) {
+				split := nfa_emit(m, Inst{op = .Split, x = len(m.prog) + 1, y = 0})
+				nfa_compile_node(m, n.child)
+				m.prog[split].y = len(m.prog)
+			}
+		}
+	case .Backref, .Look:
+		// Unreachable: nfa_ok_node rejected these patterns.
+	}
+}
+
+compile_nfa :: proc(m: ^Matcher) {
+	if m.root == nil || !nfa_ok_node(m.root) {
+		return
+	}
+	nfa_compile_alts(m, m.root.alts[:])
+	nfa_emit(m, Inst{op = .Match})
+	if len(m.prog) > 8192 {
+		clear(&m.prog)
+		return
+	}
+	m.visited = make([]int, len(m.prog))
+	m.has_nfa = true
+}
+
+nfa_assert_pass :: proc(m: ^Matcher, kind: Node_Kind, pos: int, line: []u8) -> bool {
+	#partial switch kind {
+	case .Bol:
+		return pos == 0
+	case .Eol:
+		return pos == len(line)
+	case .Word, .Not_Word:
+		a := pos > 0 && is_word(line[pos - 1])
+		b := pos < len(line) && is_word(line[pos])
+		return (a != b) == (kind == .Word)
+	case:
+		return true
+	}
+}
+
+nfa_add :: proc(m: ^Matcher, list: ^[dynamic]int, pc, pos: int, line: []u8) {
+	if pc < 0 || pc >= len(m.prog) || m.visited[pc] == m.gen {
+		return
+	}
+	m.visited[pc] = m.gen
+	inst := m.prog[pc]
+	switch inst.op {
+	case .Jmp:
+		nfa_add(m, list, inst.x, pos, line)
+	case .Split:
+		nfa_add(m, list, inst.x, pos, line)
+		nfa_add(m, list, inst.y, pos, line)
+	case .Assert:
+		if nfa_assert_pass(m, inst.assert, pos, line) {
+			nfa_add(m, list, pc + 1, pos, line)
+		}
+	case .Char, .Match:
+		append(list, pc)
+	}
+}
+
+nfa_bump_gen :: proc(m: ^Matcher) {
+	m.gen += 1
+	if m.gen >= 1000000000 {
+		for &v in m.visited {
+			v = 0
+		}
+		m.gen = 1
+	}
+}
+
+nfa_line :: proc(m: ^Matcher, line: []u8) -> bool {
+	if len(m.visited) != len(m.prog) {
+		return false
+	}
+	clear(&m.clist)
+	clear(&m.nlist)
+	nfa_bump_gen(m)
+	nfa_add(m, &m.clist, 0, 0, line)
+	for pos := 0; pos <= len(line); pos += 1 {
+		for pc in m.clist {
+			if m.prog[pc].op == .Match {
+				return true
+			}
+		}
+		if pos >= len(line) {
+			break
+		}
+		c := line[pos]
+		nfa_bump_gen(m)
+		clear(&m.nlist)
+		for pc in m.clist {
+			inst := m.prog[pc]
+			if inst.op != .Char {
+				continue
+			}
+			n := inst.node
+			hit := false
+			if n.kind == .Byte {
+				hit = c == inst.ch || (m.fold && lower(c) == lower(inst.ch))
+			} else {
+				hit = n.set[c]
+			}
+			if hit {
+				nfa_add(m, &m.nlist, pc + 1, pos + 1, line)
+			}
+		}
+		m.clist, m.nlist = m.nlist, m.clist
+		// Restart injection shares the generation of the clist closure
+		// built by the step above, so visited marks stay consistent.
+		nfa_add(m, &m.clist, 0, pos + 1, line)
+	}
+	return false
+}
+
 bt_line :: proc(m: ^Matcher, line: []u8) -> bool {
 	m.line = line
+	if m.has_nfa {
+		return nfa_line(m, line)
+	}
+	m.steps = 0
+	m.depth = 0
 	accept := Cont{kind = .Accept}
 	anchored := len(m.root.alts) == 1 && len(m.root.alts[0]) > 0 && m.root.alts[0][0].kind == .Bol
 	for start in 0 ..= len(line) {
@@ -973,7 +1295,7 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int #no_b
 			for b != 0 {
 				shift := intrinsics.count_trailing_zeros(b)
 				pos := i + half * 8 + int(shift >> 3)
-				if bytes_equal(m, data[pos:pos + size], lit) {
+				if pos + size <= len(data) && bytes_equal(m, data[pos:pos + size], lit) {
 					return pos
 				}
 				b &~= u64(0xff) << shift
@@ -1027,6 +1349,10 @@ find_exact :: proc(data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 			for b != 0 {
 				shift := intrinsics.count_trailing_zeros(b)
 				pos := i + half * 8 + int(shift >> 3)
+				if pos + size > len(data) {
+					b &~= u64(0xff) << shift
+					continue
+				}
 				if size == 5 {
 					if intrinsics.unaligned_load((^u32)(&p[pos])) == lit4 && p[pos + 4] == lit_p[4] {
 						return pos
@@ -1260,9 +1586,109 @@ find_backref :: proc(m: ^Matcher, data: []u8, from: int) -> int {
 
 // === Section: Line driver (matcher_search_) ===
 
+count_newlines :: proc(data: []u8) -> int {
+	n := 0
+	for c in data {
+		if c == '\n' {
+			n += 1
+		}
+	}
+	return n
+}
+
+// Tests whether a single line matches (before inversion).
+line_matches :: proc(m: ^Matcher, line: []u8) -> bool {
+	switch m.mode {
+	case .Literals:
+		if len(m.lits) == 1 {
+			lit := m.lits[0]
+			if m.word {
+				from := 0
+				for from <= len(line) {
+					pos := find_literal(m, line, from, lit)
+					if pos >= len(line) {
+						return false
+					}
+					end := pos + len(lit)
+					if (pos == 0 || !is_word(line[pos - 1])) && (end >= len(line) || !is_word(line[end])) {
+						return true
+					}
+					from = pos + 1
+				}
+				return false
+			}
+			return find_literal(m, line, 0, lit) < len(line)
+		}
+		return find_multi(m, line, 0) < len(line)
+	case .Backref:
+		return find_backref(m, line, 0) < len(line)
+	case .Regex:
+		if len(m.lits) == 1 && find_literal(m, line, 0, m.lits[0]) >= len(line) {
+			return false
+		}
+		return bt_line(m, line)
+	}
+	return false
+}
+
+emit_match_line :: proc(m: ^Matcher, prefix: string, out: ^[dynamic]u8, line: []u8, lineno: int) {
+	append(out, prefix)
+	if m.line_number {
+		digits: [20]u8
+		n, v := 0, lineno
+		if v == 0 {
+			append(out, '0')
+		} else {
+			for v > 0 {
+				digits[n] = u8('0' + v % 10)
+				n += 1
+				v /= 10
+			}
+			for n > 0 {
+				n -= 1
+				append(out, digits[n])
+			}
+		}
+		append(out, ':')
+	}
+	append(out, ..line)
+	append(out, '\n')
+}
+
 // data holds complete lines; returns the number of matching lines.
 matcher_search_buffer :: proc(m: ^Matcher, data: []u8, prefix: string, out: ^[dynamic]u8, count_only, files_only: bool) -> int {
-	total, from := 0, 0
+	total := 0
+	ln := m.line_no_start
+	if ln <= 0 {
+		ln = 1
+	}
+	// Invert and fixed-string word search need per-line evaluation.
+	if m.invert || (m.word && m.mode == .Literals && len(m.lits) == 1) {
+		from := 0
+		for from < len(data) {
+			end := find_byte(data, from, '\n')
+			line := data[from:end]
+			matched := line_matches(m, line)
+			if m.invert {
+				matched = !matched
+			}
+			if matched {
+				total += 1
+				if files_only {
+					m.line_no_start = ln + 1
+					return 1
+				}
+				if !count_only {
+					emit_match_line(m, prefix, out, line, ln)
+				}
+			}
+			ln += 1
+			from = end + 1
+		}
+		m.line_no_start = ln
+		return total
+	}
+	from := 0
 	for from < len(data) {
 		pos := from
 		switch m.mode {
@@ -1280,27 +1706,31 @@ matcher_search_buffer :: proc(m: ^Matcher, data: []u8, prefix: string, out: ^[dy
 			}
 		}
 		if pos >= len(data) {
+			ln += count_newlines(data[from:])
 			break
 		}
 		start := pos
 		for start > from && data[start - 1] != '\n' {
 			start -= 1
 		}
+		ln += count_newlines(data[from:start])
 		end := find_byte(data, pos, '\n')
 		from = end + 1
+		line_no := ln
+		ln += 1
 		if m.mode == .Regex && !bt_line(m, data[start:end]) {
 			continue
 		}
 		total += 1
 		if files_only {
+			m.line_no_start = ln
 			return 1
 		}
 		if !count_only {
-			append(out, prefix)
-			append(out, ..data[start:end])
-			append(out, '\n')
+			emit_match_line(m, prefix, out, data[start:end], line_no)
 		}
 	}
+	m.line_no_start = ln
 	return total
 }
 

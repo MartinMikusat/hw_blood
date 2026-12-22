@@ -25,6 +25,9 @@ foreign libc {
 	sys_write :: proc(fd: c.int, buf: rawptr, n: c.size_t) -> int ---
 	@(link_name = "close$NOCANCEL")
 	sys_close :: proc(fd: c.int) -> c.int ---
+	@(link_name = "__error")
+	sys_errno :: proc() -> ^c.int ---
+	isatty :: proc(fd: c.int) -> c.int ---
 	sysctlbyname :: proc(name: cstring, oldp: rawptr, oldlenp: ^c.size_t, newp: rawptr, newlen: c.size_t) -> c.int ---
 }
 
@@ -43,6 +46,12 @@ FLUSH_AT :: 60000
 HEAD :: 65536
 BULK :: 16384
 
+Filename_Mode :: enum {
+	Auto,
+	Always,
+	Never,
+}
+
 Config :: struct {
 	pattern:       string,
 	fixed, pcre:   bool,
@@ -54,6 +63,10 @@ Config :: struct {
 	text:          bool,
 	hidden:        bool,
 	no_ignore:     bool,
+	line_number:   bool,
+	invert:        bool,
+	word:          bool,
+	filename_mode: Filename_Mode,
 	with_filename: bool,
 	threads:       int,
 }
@@ -96,6 +109,9 @@ flush_output :: proc(w: ^Worker) {
 	for off < len(w.out) {
 		rem := len(w.out) - off
 		n := sys_write(1, &w.out[off], c.size_t(rem))
+		if n < 0 && sys_errno() != nil && sys_errno()^ == 4 { // EINTR
+			continue
+		}
 		if n <= 0 {
 			break
 		}
@@ -105,9 +121,19 @@ flush_output :: proc(w: ^Worker) {
 }
 
 is_binary :: proc(data: []u8) -> bool {
-	n := min(len(data), 8192)
+	n := len(data)
 	i := 0
 	zero: #simd[16]u8
+	for ; i + 64 <= n; i += 64 {
+		v0 := intrinsics.unaligned_load((^#simd[16]u8)(&data[i]))
+		v1 := intrinsics.unaligned_load((^#simd[16]u8)(&data[i + 16]))
+		v2 := intrinsics.unaligned_load((^#simd[16]u8)(&data[i + 32]))
+		v3 := intrinsics.unaligned_load((^#simd[16]u8)(&data[i + 48]))
+		eq := (simd.lanes_eq(v0, zero) | simd.lanes_eq(v1, zero)) | (simd.lanes_eq(v2, zero) | simd.lanes_eq(v3, zero))
+		if simd.reduce_or(eq) != 0 {
+			return true
+		}
+	}
 	for ; i + 16 <= n; i += 16 {
 		v := intrinsics.unaligned_load((^#simd[16]u8)(&data[i]))
 		if simd.reduce_or(simd.lanes_eq(v, zero)) != 0 {
@@ -132,8 +158,7 @@ read_file :: proc(w: ^Worker, fd: c.int, regular, skip_binary: bool) -> (data: [
 		}
 		return nil, n == 0
 	}
-	decided := regular || n >= 8192
-	if skip_binary && is_binary(w.head[:min(n, 8192)]) {
+	if skip_binary && regular && is_binary(w.head[:n]) {
 		return nil, false
 	}
 	if regular && n < HEAD {
@@ -164,7 +189,7 @@ read_file :: proc(w: ^Worker, fd: c.int, regular, skip_binary: bool) -> (data: [
 		}
 		used += got
 	}
-	if skip_binary && !decided && is_binary(w.data[:min(used, 8192)]) {
+	if skip_binary && is_binary(w.data[:used]) {
 		return nil, false
 	}
 	return w.data[:used], true
@@ -207,13 +232,12 @@ search_file_at :: proc(w: ^Worker, dirfd: c.int, name: cstring, path: string, re
 
 	if cfg.search_zip {
 		magic: [2]u8
-		if strings.has_suffix(path, ".gz") {
-			search_gzip(w, path, prefix)
-			return
-		}
-		// pread leaves the file offset alone, so no reopen is needed.
+		// pread leaves the file offset alone, so no reopen is needed. Magic
+		// decides, not the suffix: gzip without .gz decompresses here (before
+		// the binary NUL check in read_file), plain text named .gz falls through.
 		got := posix.pread(posix.FD(fd), raw_data(magic[:]), 2, 0)
 		if got == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+			w.matcher.line_no_start = 1
 			search_gzip(w, path, prefix)
 			return
 		}
@@ -227,6 +251,7 @@ search_file_at :: proc(w: ^Worker, dirfd: c.int, name: cstring, path: string, re
 	if !ok || len(data) == 0 {
 		return
 	}
+	w.matcher.line_no_start = 1
 	n := matcher_search_buffer(&w.matcher, data, prefix, &w.out, cfg.count, cfg.files_only)
 	if n > 0 {
 		w.found = true
@@ -264,7 +289,7 @@ search_gzip :: proc(w: ^Worker, path, prefix: string) {
 		if used == 0 {
 			break
 		}
-		if first && !cfg.text && is_binary(w.data[:min(used, 8192)]) {
+		if first && !cfg.text && is_binary(w.data[:used]) {
 			return
 		}
 		first = false
@@ -299,14 +324,56 @@ search_gzip :: proc(w: ^Worker, path, prefix: string) {
 	}
 }
 
+search_stdin :: proc(w: ^Worker) {
+	cfg := w.cfg
+	clear(&w.prefix)
+	if cfg.with_filename {
+		append(&w.prefix, "<stdin>:")
+	}
+	prefix := string(w.prefix[:])
+	data, ok := read_file(w, 0, false, !cfg.text)
+	if !ok || len(data) == 0 {
+		return
+	}
+	w.matcher.line_no_start = 1
+	n := matcher_search_buffer(&w.matcher, data, prefix, &w.out, cfg.count, cfg.files_only)
+	if n > 0 {
+		w.found = true
+		if cfg.files_only {
+			emit_path(w, "<stdin>")
+		} else if cfg.count {
+			emit_count(w, prefix, n)
+		}
+	}
+	if len(w.out) >= FLUSH_AT {
+		flush_output(w)
+	}
+}
+
 worker_init :: proc(w: ^Worker, cfg: ^Config) -> bool {
 	w.cfg = cfg
 	if cfg.list_files {
 		return true
 	}
+	pattern := cfg.pattern
+	wrapped: string
+	defer if len(wrapped) > 0 {
+		delete(wrapped)
+	}
+	if cfg.word && !cfg.fixed {
+		wrapped = strings.concatenate({"\\b(?:", cfg.pattern, ")\\b"})
+		pattern = wrapped
+	}
 	ok: bool
-	w.matcher, ok = matcher_compile(cfg.pattern, cfg.fixed, cfg.pcre, cfg.ignore_case)
-	return ok
+	w.matcher, ok = matcher_compile(pattern, cfg.fixed, cfg.pcre, cfg.ignore_case)
+	if !ok {
+		return false
+	}
+	w.matcher.invert = cfg.invert
+	w.matcher.line_number = cfg.line_number
+	w.matcher.word = w.matcher.word || (cfg.word && cfg.fixed)
+	w.matcher.line_no_start = 1
+	return true
 }
 
 die :: proc(msg: string, arg: string) -> ! {
@@ -328,7 +395,7 @@ parse_threads :: proc(s: string) -> int {
 main :: proc() {
 	cfg: Config
 	positional: [dynamic]string
-	force_name, force_no_name, no_flags: bool
+	no_flags: bool
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -346,8 +413,11 @@ main :: proc() {
 		case "--files": cfg.list_files = true
 		case "--search-zip": cfg.search_zip = true
 		case "--ignore-case": cfg.ignore_case = true
-		case "--with-filename": force_name = true
-		case "--no-filename": force_no_name = true
+		case "--with-filename": cfg.filename_mode = .Always
+		case "--no-filename": cfg.filename_mode = .Never
+		case "--line-number": cfg.line_number = true
+		case "--invert-match": cfg.invert = true
+		case "--word-regexp": cfg.word = true
 		case "--hidden": cfg.hidden = true
 		case "--no-ignore": cfg.no_ignore = true
 		case "--text": cfg.text = true
@@ -373,8 +443,11 @@ main :: proc() {
 				case 'l': cfg.files_only = true
 				case 'z': cfg.search_zip = true
 				case 'i': cfg.ignore_case = true
-				case 'H': force_name = true
-				case 'h': force_no_name = true
+				case 'H': cfg.filename_mode = .Always
+				case 'h': cfg.filename_mode = .Never
+				case 'n': cfg.line_number = true
+				case 'v': cfg.invert = true
+				case 'w': cfg.word = true
 				case 'a': cfg.text = true
 				case 'j':
 					value := a[k + 1:]
@@ -403,8 +476,13 @@ main :: proc() {
 		paths = paths[1:]
 	}
 	default_paths := [1]string{"."}
+	stdin_paths := [1]string{"-"}
 	if len(paths) == 0 {
-		paths = default_paths[:]
+		if !cfg.list_files && isatty(0) == 0 {
+			paths = stdin_paths[:]
+		} else {
+			paths = default_paths[:]
+		}
 	}
 
 	if cfg.threads == 0 {
@@ -414,5 +492,5 @@ main :: proc() {
 		cfg.threads = clamp(int(ncpu) + 2, 1, 12)
 	}
 
-	os.exit(run(&cfg, paths, force_name, force_no_name))
+	os.exit(run(&cfg, paths))
 }

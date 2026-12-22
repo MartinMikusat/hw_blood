@@ -283,7 +283,11 @@ parse_valid :: proc(d: []u8, i: ^int) -> Value {
 	plain := true
 	switch d[start] {
 	case '"':
-		i^, _ = skip_string(d, start, &plain)
+		end_s, ok_s := skip_string(d, start, &plain)
+		if !ok_s {
+			fail("invalid JSON input")
+		}
+		i^ = end_s
 		return Value{kind = .String, raw = string(d[start:i^])}
 	case '[':
 		base := len(scratch_vals)
@@ -305,7 +309,11 @@ parse_valid :: proc(d: []u8, i: ^int) -> Value {
 		i^ = skip_ws(d, start + 1)
 		for d[i^] != '}' {
 			k := i^
-			i^, _ = skip_string(d, k, &plain)
+			end_k, ok_k := skip_string(d, k, &plain)
+			if !ok_k {
+				fail("invalid JSON input")
+			}
+			i^ = end_k
 			key := string(d[k:i^])
 			i^ = skip_ws(d, i^) + 1 // ':'
 			v := parse_valid(d, i)
@@ -329,7 +337,11 @@ parse_valid :: proc(d: []u8, i: ^int) -> Value {
 		i^ += 4
 		return Value{}
 	}
-	i^, _ = skip_number(d, start, &plain)
+	end_n, ok_n := skip_number(d, start, &plain)
+	if !ok_n {
+		fail("invalid JSON input")
+	}
+	i^ = end_n
 	s := string(d[start:i^])
 	n, fast := parse_decimal(s)
 	if !fast {
@@ -468,59 +480,230 @@ write_json_string :: proc(raw: string) {
 	put(raw)
 }
 
+// jq decNumber formatting for a raw number span containing an exponent.
+// Spans without 'e'/'E' (or that are not numbers) are returned unchanged.
+format_raw_number :: proc(raw: string, allocator := context.temp_allocator) -> string {
+	if len(raw) == 0 || !(raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9')) {
+		return raw
+	}
+	if strings.index_byte(raw, 'e') < 0 && strings.index_byte(raw, 'E') < 0 {
+		return raw
+	}
+	neg := raw[0] == '-'
+	exp_at := len(raw)
+	for k in 0 ..< len(raw) {
+		if raw[k] == 'e' || raw[k] == 'E' {
+			exp_at = k
+			break
+		}
+	}
+	mant := raw[(neg ? 1 : 0):exp_at]
+	exp_val := 0
+	if exp_at < len(raw) {
+		es := raw[exp_at + 1:]
+		ei := 0
+		eneg := false
+		if ei < len(es) && (es[ei] == '+' || es[ei] == '-') {
+			eneg = es[ei] == '-'
+			ei += 1
+		}
+		ev := 0
+		for ; ei < len(es); ei += 1 {
+			if es[ei] >= '0' && es[ei] <= '9' {
+				ev = ev * 10 + int(es[ei] - '0')
+			}
+		}
+		exp_val = eneg ? -ev : ev
+	}
+	db := strings.builder_make(allocator)
+	frac := 0
+	seen_dot := false
+	for k in 0 ..< len(mant) {
+		if mant[k] == '.' {
+			seen_dot = true
+		} else {
+			strings.write_byte(&db, mant[k])
+			if seen_dot {
+				frac += 1
+			}
+		}
+	}
+	digits := strings.to_string(db)
+	lz := 0
+	for lz < len(digits) && digits[lz] == '0' {
+		lz += 1
+	}
+	if lz == len(digits) {
+		return neg ? "-0" : "0"
+	}
+	digits = digits[lz:]
+	e10 := exp_val - frac
+	tz := len(digits)
+	for tz > 1 && digits[tz - 1] == '0' {
+		tz -= 1
+		e10 += 1
+	}
+	digits = digits[:tz]
+	adj := e10 + len(digits) - 1
+	b := strings.builder_make(allocator)
+	if neg {
+		strings.write_byte(&b, '-')
+	}
+	if e10 > 0 || adj < -6 {
+		strings.write_byte(&b, digits[0])
+		if len(digits) > 1 {
+			strings.write_byte(&b, '.')
+			strings.write_string(&b, digits[1:])
+		}
+		strings.write_byte(&b, 'E')
+		if adj >= 0 {
+			strings.write_byte(&b, '+')
+		}
+		tmp: [32]u8
+		strings.write_string(&b, strconv.write_int(tmp[:], i64(adj), 10))
+	} else if e10 == 0 {
+		strings.write_string(&b, digits)
+	} else {
+		point := len(digits) + e10
+		if point > 0 {
+			strings.write_string(&b, digits[:point])
+			strings.write_byte(&b, '.')
+			strings.write_string(&b, digits[point:])
+		} else {
+			strings.write_string(&b, "0.")
+			for _ in 0 ..< -point {
+				strings.write_byte(&b, '0')
+			}
+			strings.write_string(&b, digits)
+		}
+	}
+	return strings.to_string(b)
+}
+
+put_raw_number :: proc(raw: string) {
+	if strings.index_byte(raw, 'e') < 0 && strings.index_byte(raw, 'E') < 0 {
+		put(raw)
+		return
+	}
+	put(format_raw_number(raw))
+}
+
+// jq jvp_dtoa_fmt rule: shortest digits s with decpt = exp10+1; fixed iff
+// decpt >= -3 and (decpt - ndigits) <= 15, scientific otherwise.
+format_number_jvp :: proc(n: f64, buf: []u8) -> string {
+	if math.is_nan(n) {
+		return "null"
+	}
+	v := clamp(n, -max(f64), max(f64))
+	if v == 0 {
+		if math.sign_bit(v) {
+			buf[0] = '-'
+			buf[1] = '0'
+			return string(buf[:2])
+		}
+		buf[0] = '0'
+		return string(buf[:1])
+	}
+	ebuf: [64]u8
+	s := strconv.write_float(ebuf[:], v, 'e', -1, 64)
+	neg := len(s) > 0 && s[0] == '-'
+	i := (len(s) > 0 && (s[0] == '-' || s[0] == '+')) ? 1 : 0
+	digits: [32]u8
+	ndigits := 0
+	for ; i < len(s) && s[i] != 'e' && s[i] != 'E'; i += 1 {
+		if s[i] >= '0' && s[i] <= '9' && ndigits < len(digits) {
+			digits[ndigits] = s[i]
+			ndigits += 1
+		}
+	}
+	exp_val := 0
+	if i < len(s) {
+		i += 1
+		eneg := false
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			eneg = s[i] == '-'
+			i += 1
+		}
+		for ; i < len(s); i += 1 {
+			if s[i] >= '0' && s[i] <= '9' {
+				exp_val = exp_val * 10 + int(s[i] - '0')
+			}
+		}
+		if eneg {
+			exp_val = -exp_val
+		}
+	}
+	for ndigits > 1 && digits[ndigits - 1] == '0' {
+		ndigits -= 1
+	}
+	decpt := exp_val + 1
+	pos := 0
+	if neg {
+		buf[pos] = '-'
+		pos += 1
+	}
+	if decpt >= -3 && (decpt - ndigits) <= 15 {
+		if decpt <= 0 {
+			buf[pos] = '0'
+			pos += 1
+			buf[pos] = '.'
+			pos += 1
+			for _ in 0 ..< (-decpt) {
+				buf[pos] = '0'
+				pos += 1
+			}
+			copy(buf[pos:], digits[:ndigits])
+			pos += ndigits
+		} else if decpt >= ndigits {
+			copy(buf[pos:], digits[:ndigits])
+			pos += ndigits
+			for _ in 0 ..< (decpt - ndigits) {
+				buf[pos] = '0'
+				pos += 1
+			}
+		} else {
+			copy(buf[pos:], digits[:decpt])
+			pos += decpt
+			buf[pos] = '.'
+			pos += 1
+			copy(buf[pos:], digits[decpt:ndigits])
+			pos += ndigits - decpt
+		}
+	} else {
+		buf[pos] = digits[0]
+		pos += 1
+		if ndigits > 1 {
+			buf[pos] = '.'
+			pos += 1
+			copy(buf[pos:], digits[1:ndigits])
+			pos += ndigits - 1
+		}
+		buf[pos] = 'e'
+		pos += 1
+		expv := decpt - 1
+		if expv >= 0 {
+			buf[pos] = '+'
+			pos += 1
+		} else {
+			buf[pos] = '-'
+			pos += 1
+			expv = -expv
+		}
+		if expv < 10 {
+			buf[pos] = '0'
+			pos += 1
+		}
+		tmp: [16]u8
+		es := strconv.write_int(tmp[:], i64(expv), 10)
+		copy(buf[pos:], es)
+		pos += len(es)
+	}
+	return string(buf[:pos])
+}
+
 write_number :: proc(n: f64) {
 	buf: [64]u8
-	v := n
-	if math.is_nan(v) {
-		put("null")
-		return
-	}
-	v = clamp(v, -max(f64), max(f64))
-	a := math.abs(v)
-	if math.trunc(v) == v && a < 1e15 {
-		if v == 0 && math.sign_bit(v) {
-			put("-0")
-			return
-		}
-		put(strconv.write_int(buf[:], i64(v), 10))
-		return
-	}
-	// Up to two decimals: below 1e9 a round-tripping r/100 is the shortest form.
-	if a < 1e9 {
-		r := math.round(v * 100)
-		if r / 100 == v {
-			n := u64(math.abs(r))
-			whole, frac := n / 100, n % 100
-			end := len(buf)
-			if frac % 10 != 0 {
-				end -= 1
-				buf[end] = '0' + u8(frac % 10)
-			}
-			end -= 1
-			buf[end] = '0' + u8(frac / 10)
-			end -= 1
-			buf[end] = '.'
-			for {
-				end -= 1
-				buf[end] = '0' + u8(whole % 10)
-				whole /= 10
-				if whole == 0 {
-					break
-				}
-			}
-			if v < 0 {
-				end -= 1
-				buf[end] = '-'
-			}
-			put(string(buf[end:]))
-			return
-		}
-	}
-	s := strconv.write_float(buf[:], v,a >= 1e-4 && a < 1e21 ? 'f' : 'g', -1, 64)
-	if len(s) > 0 && s[0] == '+' {
-		s = s[1:]
-	}
-	put(s)
+	put(format_number_jvp(n, buf[:]))
 }
 
 newline_indent :: proc(level: int) {
@@ -537,7 +720,7 @@ write_value :: proc(v: Value, pretty: bool, level := 0) {
 	case .True: put("true")
 	case .Number:
 		if v.raw != "" {
-			put(v.raw)
+			put_raw_number(v.raw)
 		} else {
 			write_number(v.num)
 		}

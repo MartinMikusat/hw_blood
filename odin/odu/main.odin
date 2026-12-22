@@ -123,6 +123,7 @@ Worker :: struct #align(128) {
 	files:      i64,
 	symlinks:   i64,
 	dirs:       i64,
+	errors:     i64,
 	hardlinks:  [dynamic]Hardlink_Entry,
 	name_arena: [dynamic]u8,
 	offsets:    [dynamic]int,
@@ -281,9 +282,6 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 				if alloc_size > 0 {
 					w.disk += alloc_size
 				}
-				if total_size > 0 {
-					w.apparent += total_size
-				}
 				if name_ptr != nil {
 					off := len(w.name_arena)
 					append(&w.offsets, off)
@@ -334,6 +332,8 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 					if child_fd >= 0 {
 						append(&w.spill, Work_Item{fd = child_fd})
+					} else {
+						w.errors += 1
 					}
 				}
 				pushed := 0
@@ -366,6 +366,7 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 					cname := cast(cstring)(&w.name_arena[off])
 					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 					if child_fd < 0 {
+						w.errors += 1
 						continue
 					}
 					process_dir_bulk(w, child_fd, depth + 1)
@@ -380,6 +381,7 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 		cname := cast(cstring)(&w.name_arena[off])
 		child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		if child_fd < 0 {
+			w.errors += 1
 			continue
 		}
 		if depth < MAX_DFS_DEPTH {
@@ -409,6 +411,7 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 	dirp := sys_fdopendir(fd)
 	if dirp == nil {
+		w.errors += 1
 		sys_close(fd)
 		return
 	}
@@ -448,9 +451,6 @@ process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 			w.dirs += 1
 			if alloc_size > 0 {
 				w.disk += alloc_size
-			}
-			if total_size > 0 {
-				w.apparent += total_size
 			}
 			off := len(w.name_arena)
 			append(&w.offsets, off)
@@ -502,6 +502,8 @@ process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 					if child_fd >= 0 {
 						append(&w.spill, Work_Item{fd = child_fd})
+					} else {
+						w.errors += 1
 					}
 				}
 				pushed := 0
@@ -534,6 +536,7 @@ process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 					cname := cast(cstring)(&w.name_arena[off])
 					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 					if child_fd < 0 {
+						w.errors += 1
 						continue
 					}
 					process_dir_readdir(w, child_fd, depth + 1)
@@ -548,6 +551,7 @@ process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 		cname := cast(cstring)(&w.name_arena[off])
 		child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		if child_fd < 0 {
+			w.errors += 1
 			continue
 		}
 		if depth < MAX_DFS_DEPTH {
@@ -578,6 +582,7 @@ process_path :: proc(w: ^Worker, path: cstring) {
 	fd := sys_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 	free_cstring(path)
 	if fd < 0 {
+		w.errors += 1
 		return
 	}
 	if w.shared.readdir {
@@ -715,27 +720,31 @@ dedup_hardlinks :: proc(workers: []Worker, total_disk: ^i64, total_apparent: ^i6
 }
 
 print_json_escaped :: proc(s: string) {
+	b: strings.Builder
+	strings.builder_init_len_cap(&b, 0, len(s) + 8)
+	defer strings.builder_destroy(&b)
 	for i := 0; i < len(s); i += 1 {
 		ch := s[i]
 		switch ch {
 		case '"':
-			fmt.print("\\\"")
+			strings.write_string(&b, "\\\"")
 		case '\\':
-			fmt.print("\\\\")
+			strings.write_string(&b, "\\\\")
 		case '\n':
-			fmt.print("\\n")
+			strings.write_string(&b, "\\n")
 		case '\r':
-			fmt.print("\\r")
+			strings.write_string(&b, "\\r")
 		case '\t':
-			fmt.print("\\t")
+			strings.write_string(&b, "\\t")
 		case:
 			if ch < 0x20 {
-				fmt.printf("\\u%04x", int(ch))
+				fmt.sbprintf(&b, "\\u%04x", int(ch))
 			} else {
-				fmt.printf("%c", rune(ch))
+				strings.write_byte(&b, ch)
 			}
 		}
 	}
+	fmt.print(strings.to_string(b))
 }
 
 print_result :: proc(root: string, total, disk, apparent, files, symlinks, dirs: i64, json, sk: bool) {
@@ -747,68 +756,20 @@ print_result :: proc(root: string, total, disk, apparent, files, symlinks, dirs:
 			total, disk, apparent, files, symlinks, dirs,
 		)
 	} else if sk {
-		fmt.printf("%d\t%s\n", total / 1024, root)
+		kib := (total + 1023) / 1024
+		fmt.printf("%d\t%s\n", kib, root)
 	} else {
 		fmt.printf("%d bytes\t%s\n", total, root)
 	}
 }
 
-main :: proc() {
-	json := false
-	sk := false
-	readdir := false
-	thread_opt := 0
-	root := "."
-
-	args := os.args[1:]
-	for i := 0; i < len(args); i += 1 {
-		arg := args[i]
-		if arg == "--json" {
-			json = true
-		} else if arg == "--readdir" {
-			readdir = true
-		} else if arg == "--no-tui" {
-			// Default non-TUI summary.
-		} else if arg == "-s" || arg == "-k" || arg == "-sk" || arg == "-ks" {
-			sk = true
-		} else if arg == "-j" || arg == "--threads" {
-			if i + 1 < len(args) {
-				i += 1
-				if v, ok := strconv.parse_int(args[i]); ok {
-					thread_opt = v
-				}
-			}
-		} else if strings.has_prefix(arg, "--threads=") {
-			if v, ok := strconv.parse_int(arg[len("--threads="):]); ok {
-				thread_opt = v
-			}
-		} else if strings.has_prefix(arg, "-j") && len(arg) > 2 {
-			if v, ok := strconv.parse_int(arg[2:]); ok {
-				thread_opt = v
-			}
-		} else if !strings.has_prefix(arg, "-") {
-			root = arg
-		}
-	}
-
-	rl: posix.rlimit
-	if posix.getrlimit(.NOFILE, &rl) == .OK {
-		target := posix.rlim_t(16384)
-		if rl.rlim_max < target {
-			target = rl.rlim_max
-		}
-		if rl.rlim_cur < target {
-			rl.rlim_cur = target
-			_ = posix.setrlimit(.NOFILE, &rl)
-		}
-	}
-
+scan_root :: proc(root: string, num: int, readdir, json, sk: bool) -> bool {
 	root_c := dup_cstring(root)
 	st: posix.stat_t
 	if posix.lstat(root_c, &st) != .OK {
-		fmt.eprintln("odu: cannot stat path")
+		fmt.eprintf("odu: %s: No such file or directory\n", root)
 		free_cstring(root_c)
-		os.exit(1)
+		return false
 	}
 
 	if !posix.S_ISDIR(st.st_mode) {
@@ -823,24 +784,17 @@ main :: proc() {
 		}
 		free_cstring(root_c)
 		print_result(root, disk, disk, apparent, files, symlinks, 0, json, sk)
-		return
+		return true
 	}
 
 	root_disk := i64(st.st_blocks) * 512
-	root_apparent := i64(st.st_size)
+	root_apparent: i64 = 0
 
-	num := thread_opt
-	if num <= 0 {
-		ncpu := int(sys_sysconf(58))
-		num = ncpu + 2
-		if num < 1 {
-			num = 1
-		}
-		if num > 12 {
-			num = 12
-		}
-	} else if num > 64 {
-		num = 64
+	root_fd := sys_open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+	free_cstring(root_c)
+	if root_fd < 0 {
+		fmt.eprintf("odu: %s: Permission denied\n", root)
+		return false
 	}
 
 	shared: Shared
@@ -848,20 +802,23 @@ main :: proc() {
 	shared.readdir = readdir
 	shared.stat_dirs = root_disk > 0
 	shared.json = json
-	if readdir {
-		append(&shared.queue, Work_Item{fd = -1, path = root_c})
-		sync.atomic_store_explicit(&shared.queued, 1, .Relaxed)
-	} else {
-		root_fd := sys_open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-		free_cstring(root_c)
-		if root_fd >= 0 {
-			append(&shared.queue, Work_Item{fd = root_fd})
-			sync.atomic_store_explicit(&shared.queued, 1, .Relaxed)
-			sync.atomic_store_explicit(&shared.queued_fds, 1, .Relaxed)
-		}
-	}
+	append(&shared.queue, Work_Item{fd = root_fd})
+	sync.atomic_store_explicit(&shared.queued, 1, .Relaxed)
+	sync.atomic_store_explicit(&shared.queued_fds, 1, .Relaxed)
 
 	workers := make([]Worker, num)
+	defer {
+		for i := 0; i < num; i += 1 {
+			delete(workers[i].buf)
+			delete(workers[i].hardlinks)
+			delete(workers[i].name_arena)
+			delete(workers[i].offsets)
+			delete(workers[i].spill)
+			delete(workers[i].local_queue)
+		}
+		delete(workers)
+		delete(shared.queue)
+	}
 	for i := 0; i < num; i += 1 {
 		workers[i].shared = &shared
 		buf, _ := mem.alloc_bytes_non_zeroed(131072)
@@ -889,6 +846,7 @@ main :: proc() {
 	files: i64 = 0
 	symlinks: i64 = 0
 	dirs: i64 = 1
+	total_errors: i64 = 0
 	for i := 0; i < num; i += 1 {
 		w := &workers[i]
 		total_disk += w.disk
@@ -896,8 +854,111 @@ main :: proc() {
 		files += w.files
 		symlinks += w.symlinks
 		dirs += w.dirs
+		total_errors += w.errors
 	}
 	dedup_hardlinks(workers, &total_disk, &total_apparent)
+	if total_errors > 0 {
+		fmt.eprintf("odu: %s: failed to read %d subdirector%s\n", root, total_errors, total_errors == 1 ? "y" : "ies")
+	}
 
 	print_result(root, total_disk, total_disk, total_apparent, files, symlinks, dirs, json, sk)
+	return total_errors == 0
+}
+
+main :: proc() {
+	json := false
+	sk := false
+	readdir := false
+	thread_opt := 0
+	roots: [dynamic]string
+	defer delete(roots)
+	end_flags := false
+
+	args := os.args[1:]
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if !end_flags && arg == "--" {
+			end_flags = true
+		} else if !end_flags && arg == "--json" {
+			json = true
+		} else if !end_flags && arg == "--readdir" {
+			readdir = true
+		} else if !end_flags && arg == "--no-tui" {
+			// Default non-TUI summary.
+		} else if !end_flags && (arg == "-s" || arg == "-k" || arg == "-sk" || arg == "-ks") {
+			sk = true
+		} else if !end_flags && (arg == "-j" || arg == "--threads") {
+			if i + 1 >= len(args) {
+				fmt.eprintf("odu: option '%s' requires an argument\n", arg)
+				os.exit(1)
+			}
+			i += 1
+			v, ok := strconv.parse_int(args[i])
+			if !ok || v < 0 {
+				fmt.eprintf("odu: invalid thread count '%s'\n", args[i])
+				os.exit(1)
+			}
+			thread_opt = v
+		} else if !end_flags && strings.has_prefix(arg, "--threads=") {
+			val := arg[len("--threads="):]
+			v, ok := strconv.parse_int(val)
+			if !ok || v < 0 {
+				fmt.eprintf("odu: invalid thread count '%s'\n", val)
+				os.exit(1)
+			}
+			thread_opt = v
+		} else if !end_flags && strings.has_prefix(arg, "-j") && len(arg) > 2 {
+			val := arg[2:]
+			v, ok := strconv.parse_int(val)
+			if !ok || v < 0 {
+				fmt.eprintf("odu: invalid thread count '%s'\n", val)
+				os.exit(1)
+			}
+			thread_opt = v
+		} else if !end_flags && strings.has_prefix(arg, "-") && len(arg) > 1 {
+			fmt.eprintf("odu: unknown option '%s'\n", arg)
+			os.exit(1)
+		} else {
+			append(&roots, arg)
+		}
+	}
+	if len(roots) == 0 {
+		append(&roots, ".")
+	}
+
+	rl: posix.rlimit
+	if posix.getrlimit(.NOFILE, &rl) == .OK {
+		target := posix.rlim_t(16384)
+		if rl.rlim_max < target {
+			target = rl.rlim_max
+		}
+		if rl.rlim_cur < target {
+			rl.rlim_cur = target
+			_ = posix.setrlimit(.NOFILE, &rl)
+		}
+	}
+
+	num := thread_opt
+	if num <= 0 {
+		ncpu := int(sys_sysconf(58))
+		num = ncpu + 2
+		if num < 1 {
+			num = 1
+		}
+		if num > 12 {
+			num = 12
+		}
+	} else if num > 64 {
+		num = 64
+	}
+
+	all_ok := true
+	for r in roots {
+		if !scan_root(r, num, readdir, json, sk) {
+			all_ok = false
+		}
+	}
+	if !all_ok {
+		os.exit(1)
+	}
 }

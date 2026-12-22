@@ -29,6 +29,7 @@ RELEASE_STEP :: 256 * 1024
 
 out_buf: [128 * 1024]u8
 out_len: int
+g_last_rc: int
 
 write_fd :: proc(fd: posix.FD, data: []u8) {
 	rest := data
@@ -67,6 +68,23 @@ fail :: proc(parts: ..string) -> ! {
 	}
 	write_fd(err, transmute([]u8)string("\n"))
 	os.exit(5)
+}
+
+// Per-record runtime error: same message shape as fail but no exit; the
+// caller records it in g_last_rc and continues with the next record.
+report_runtime_error :: proc(msg: string) {
+	flush()
+	err := posix.FD(posix.STDERR_FILENO)
+	write_fd(err, transmute([]u8)string("ojq: error: "))
+	write_fd(err, transmute([]u8)msg)
+	write_fd(err, transmute([]u8)string("\n"))
+}
+
+finish :: proc() {
+	flush()
+	if g_last_rc != 0 {
+		os.exit(g_last_rc)
+	}
 }
 
 // === Section: Input ===
@@ -108,6 +126,36 @@ load :: proc(path: string) -> Input {
 	}
 	if path != "-" {
 		posix.close(fd)
+	}
+	return Input{data = buf[:]}
+}
+
+can_open :: proc(path: string) -> bool {
+	if path == "-" {
+		return true
+	}
+	fd := posix.open(strings.clone_to_cstring(path), {})
+	if fd < 0 {
+		return false
+	}
+	posix.close(fd)
+	return true
+}
+
+report_open_error :: proc(path: string) {
+	flush()
+	err := posix.FD(posix.STDERR_FILENO)
+	write_fd(err, transmute([]u8)string("ojq: error: could not open "))
+	write_fd(err, transmute([]u8)path)
+	write_fd(err, transmute([]u8)string("\n"))
+}
+
+load_many :: proc(paths: []string) -> Input {
+	buf: [dynamic]u8
+	for p in paths {
+		inp := load(p)
+		append(&buf, ..inp.data)
+		append(&buf, '\n')
 	}
 	return Input{data = buf[:]}
 }
@@ -335,6 +383,21 @@ hit_masks :: #force_inline proc(v: #simd[16]u8) -> (u64, u64) {
 	return simd.extract(w, 0) & 0x8080808080808080, simd.extract(w, 1) & 0x8080808080808080
 }
 
+// A complete count line is valid iff it holds exactly one JSON value.
+count_line_valid :: proc(d: []u8, lo: int, hi: int) -> bool #no_bounds_check {
+	i := skip_ws(d, lo)
+	if i >= hi {
+		return true
+	}
+	canon_c: bool = true
+	end_c, ok_c := skip_value(d, i, &canon_c)
+	if !ok_c {
+		return false
+	}
+	end_c = skip_ws(d, end_c)
+	return end_c == hi
+}
+
 // d is one line that starts with '{' and ends with '}'.
 fast_count_object :: proc(d: []u8) -> bool {
 	depth := 0
@@ -404,7 +467,7 @@ fast_count_object :: proc(d: []u8) -> bool {
 			}
 		}
 	}
-	return depth == 0 && !in_str
+	return depth == 0 && !in_str && count_line_valid(d, 0, len(d))
 }
 
 // Short-string key scanner: keys are typically 2-8 bytes so a scalar loop
@@ -433,10 +496,12 @@ fast_skip_str :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 	v_q: #simd[16]u8 = '"'
 	v_s: #simd[16]u8 = '\\'
 	v_d: #simd[16]u8 = 0x7f
+	v_top: #simd[16]u8 = 0xe0
+	v_zero: #simd[16]u8 = 0
 	for j < len(d) {
 		if j + 16 <= len(d) {
 			v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(d[j:])))
-			hits := simd.bit_or(simd.lanes_eq(v, v_q), simd.lanes_eq(v, v_s))
+			hits := simd.bit_or(simd.bit_or(simd.lanes_eq(v, v_q), simd.lanes_eq(v, v_s)), simd.lanes_eq(simd.bit_and(v, v_top), v_zero))
 			if strict {
 				hits = simd.bit_or(hits, simd.lanes_eq(v, v_d))
 			}
@@ -454,10 +519,38 @@ fast_skip_str :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 		if c == '"' {
 			return j + 1
 		}
-		if strict && (c == '\\' || c == 0x7f) {
+		if c == '\\' {
+			if strict {
+				return -1
+			}
+			if j + 1 >= len(d) {
+				return -1
+			}
+			switch p[j + 1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				j += 2
+			case 'u':
+				if j + 5 >= len(d) {
+					return -1
+				}
+				for h in d[j + 2:j + 6] {
+					if !(h >= '0' && h <= '9' || h >= 'a' && h <= 'f' || h >= 'A' && h <= 'F') {
+						return -1
+					}
+				}
+				j += 6
+			case:
+				return -1
+			}
+			continue
+		}
+		if c < 0x20 {
 			return -1
 		}
-		j += c == '\\' ? 2 : 1
+		if strict && c == 0x7f {
+			return -1
+		}
+		j += 1
 	}
 	return -1
 }
@@ -674,7 +767,8 @@ fast_canonical_val :: proc(d: []u8, pos: int, depth: int) -> int #no_bounds_chec
 	return -1
 }
 
-// End of the value at pos, or -1.
+// End of the value at pos, or -1. Scalars and nested structures are
+// validated so malformed skipped values bail to the validating parser.
 fast_skip_val :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_bounds_check {
 	p := raw_data(d)
 	if pos >= len(d) {
@@ -687,36 +781,32 @@ fast_skip_val :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 		if strict {
 			return fast_canonical_val(d, pos, 0)
 		}
-		depth := 0
-		j := pos
-		for j < len(d) {
-			switch p[j] {
-			case '"':
-				j = fast_skip_str(d, j, false)
-				if j < 0 {
-					return -1
-				}
-				continue
-			case '{', '[':
-				depth += 1
-			case '}', ']':
-				depth -= 1
-				if depth == 0 {
-					return j + 1
-				}
-			}
-			j += 1
-		}
-		return -1
-	}
-	j := pos
-	for j < len(d) && p[j] != ',' && p[j] != '}' && p[j] != ' ' && p[j] != '\t' {
-		if strict && (p[j] == 'e' || p[j] == 'E') && p[pos] != 't' && p[pos] != 'f' {
+		canon_v: bool = true
+		end_v, ok_v := skip_value(d, pos, &canon_v)
+		return ok_v ? end_v : -1
+	case 't':
+		return pos + 4 <= len(d) && string(d[pos:][:4]) == "true" ? pos + 4 : -1
+	case 'f':
+		return pos + 5 <= len(d) && string(d[pos:][:5]) == "false" ? pos + 5 : -1
+	case 'n':
+		return pos + 4 <= len(d) && string(d[pos:][:4]) == "null" ? pos + 4 : -1
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		canon_n: bool = true
+		end_n, ok_n := skip_number(d, pos, &canon_n)
+		if !ok_n {
 			return -1
 		}
-		j += 1
+		if strict {
+			for k in pos ..< end_n {
+				if p[k] == 'e' || p[k] == 'E' {
+					return -1
+				}
+			}
+		}
+		return end_n
+	case:
+		return -1
 	}
-	return j > pos ? j : -1
 }
 
 // d is one line that starts with '{' and ends with '}'.
@@ -857,7 +947,7 @@ fast_one_field_obj :: proc(d: []u8, want: string) -> (span: string, ok: bool) #n
 		}
 		e := -1
 		if p[v] == '{' {
-			e = fast_skip_obj_flat(d, v)
+			e = fast_skip_val(d, v, false)
 			if e < 0 {
 				return "", false
 			}
@@ -1059,7 +1149,7 @@ write_span :: proc(span: string) {
 	case span[0] == '"':
 		write_json_string(span)
 	case:
-		put(span)
+		put_raw_number(span)
 	}
 }
 
@@ -1077,9 +1167,23 @@ emit :: proc(v: Value, pretty, raw: bool) {
 run_general :: proc(root: ^Node, span: []u8, pretty, raw: bool) {
 	i := 0
 	v := parse_valid(span, &i)
-	if out, ok := eval(root, v); ok {
-		emit(out, pretty, raw)
+	outs: [dynamic]Value
+	g_eval_failed = false
+	g_eval_err = ""
+	eval_all(root, v, &outs)
+	if g_eval_failed {
+		report_runtime_error(g_eval_err)
+		g_last_rc = 5
+		g_eval_failed = false
+		g_eval_err = ""
+		delete(outs)
+		return
 	}
+	g_last_rc = 0
+	for o in outs {
+		emit(o, pretty, raw)
+	}
+	delete(outs)
 }
 
 // One pass over d tracking { } " \ newline and control bytes. Complete
@@ -1107,6 +1211,9 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 			c := ptr[i]
 			if c == '\n' {
 				if saw_obj {
+					if !count_line_valid(d, line_start, i) {
+						return line_start
+					}
 					count^ += 1
 				}
 				saw_obj = false
@@ -1114,6 +1221,9 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 				line_start = i + 1
 			} else if c == ' ' || c == '\t' || c == '\r' {
 			} else if c == '{' {
+				if saw_obj {
+					return line_start
+				}
 				saw_obj = true
 				depth = 1
 			} else {
@@ -1244,6 +1354,9 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 					return line_start
 				}
 				if saw_obj {
+					if !count_line_valid(d, line_start, i) {
+						return line_start
+					}
 					count^ += 1
 				}
 				saw_obj = false
@@ -1274,6 +1387,9 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 	last_start^ = line_start
 	if final && saw_obj {
 		if depth != 0 || in_str {
+			return line_start
+		}
+		if !count_line_valid(d, line_start, len(d)) {
 			return line_start
 		}
 		count^ += 1
@@ -1841,6 +1957,11 @@ group_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, cou
 					if e2 < 0 {
 						return true
 					}
+					canon_g: bool = true
+					vend_g, vok_g := skip_value(buf[:limit], v, &canon_g)
+					if !vok_g || vend_g != e2 {
+						return true
+					}
 					pos = e2
 				} else if c == '[' {
 					return true // rare: let 1T handle
@@ -1854,6 +1975,55 @@ group_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, cou
 						jj += 1
 					}
 					if jj >= limit || jj == v {
+						return true
+					}
+					tok_ok := false
+					if c == 't' {
+						tok_ok = jj - v == 4 && raw_bytes_eq(&buf[v], raw_data(string("true")), 4)
+					} else if c == 'f' {
+						tok_ok = jj - v == 5 && raw_bytes_eq(&buf[v], raw_data(string("false")), 5)
+					} else if c == 'n' {
+						tok_ok = jj - v == 4 && raw_bytes_eq(&buf[v], raw_data(string("null")), 4)
+					} else {
+						p2 := v
+						if buf[p2] == '-' {
+							p2 += 1
+						}
+						istart2 := p2
+						for p2 < jj && buf[p2] >= '0' && buf[p2] <= '9' {
+							p2 += 1
+						}
+						if p2 > istart2 && !(p2 - istart2 > 1 && buf[istart2] == '0') {
+							tok_ok = true
+							if p2 < jj && buf[p2] == '.' {
+								p2 += 1
+								fs2 := p2
+								for p2 < jj && buf[p2] >= '0' && buf[p2] <= '9' {
+									p2 += 1
+								}
+								if p2 == fs2 {
+									tok_ok = false
+								}
+							}
+							if tok_ok && p2 < jj && (buf[p2] == 'e' || buf[p2] == 'E') {
+								p2 += 1
+								if p2 < jj && (buf[p2] == '+' || buf[p2] == '-') {
+									p2 += 1
+								}
+								es2 := p2
+								for p2 < jj && buf[p2] >= '0' && buf[p2] <= '9' {
+									p2 += 1
+								}
+								if p2 == es2 {
+									tok_ok = false
+								}
+							}
+							if p2 != jj {
+								tok_ok = false
+							}
+						}
+					}
+					if !tok_ok {
 						return true
 					}
 					pos = jj
@@ -2999,6 +3169,11 @@ select_chunk_leaf :: proc(buf: [^]u8, limit: int, sp: ^Select_Plan, out_ptr: [^]
 							if e2 < 0 {
 								return line_start, 2
 							}
+							canon_s: bool = true
+							vend_s, vok_s := skip_value(buf[:limit], v, &canon_s)
+							if !vok_s || vend_s != e2 {
+								return line_start, 2
+							}
 							e = e2
 						} else if vc == '[' {
 							return line_start, 2
@@ -3639,11 +3814,16 @@ cond_keep :: #force_inline proc(sp: ^Select_Plan, span: string) -> (known, keep:
 		if j < len(span) {
 			n: i64 = 0
 			is_int := true
+			ndig := 0
 			for ; j < len(span); j += 1 {
 				c := span[j]
 				if c < '0' || c > '9' {
 					is_int = false
 					break
+				}
+				ndig += 1
+				if ndig > 18 {
+					return eval_cond_span(span, sp.cond)
 				}
 				n = n * 10 + i64(c - '0')
 			}
@@ -3660,6 +3840,17 @@ cond_keep :: #force_inline proc(sp: ^Select_Plan, span: string) -> (known, keep:
 	return eval_cond_span(span, sp.cond)
 }
 
+span_has_sci :: proc(span: string) -> bool {
+	if span == "" {
+		return false
+	}
+	c := span[0]
+	if !(c == '-' || (c >= '0' && c <= '9')) {
+		return false
+	}
+	return strings.index_byte(span, 'e') >= 0 || strings.index_byte(span, 'E') >= 0
+}
+
 // Cold emit tail of select_try, kept out of the hot scan so the scan stays
 // small. Returns false (nothing written) when a span is not direct-emit safe.
 select_emit :: #force_no_inline proc(sp: ^Select_Plan, found: []string) -> bool {
@@ -3667,6 +3858,27 @@ select_emit :: #force_no_inline proc(sp: ^Select_Plan, found: []string) -> bool 
 		if !direct_span_ok(found[i]) {
 			return false
 		}
+	}
+	sci := false
+	for i in 0 ..< sp.nobj {
+		if span_has_sci(found[i]) {
+			sci = true
+			break
+		}
+	}
+	if sci {
+		for i in 0 ..< sp.nobj {
+			put(sp.prefixes[i])
+			if found[i] == "" {
+				put("null")
+			} else if span_has_sci(found[i]) {
+				put_raw_number(found[i])
+			} else {
+				put(found[i])
+			}
+		}
+		put("}\n")
+		return true
 	}
 	est := 2
 	for i in 0 ..< sp.nobj {
@@ -3704,7 +3916,11 @@ select_emit_dyn :: #force_no_inline proc(sp: ^Select_Plan, found: []string, out:
 	}
 	for i in 0 ..< sp.nobj {
 		append(out, ..transmute([]u8)sp.prefixes[i])
-		append(out, ..transmute([]u8)(found[i] == "" ? "null" : found[i]))
+		if found[i] != "" && span_has_sci(found[i]) {
+			append(out, ..transmute([]u8)format_raw_number(found[i]))
+		} else {
+			append(out, ..transmute([]u8)(found[i] == "" ? "null" : found[i]))
+		}
 	}
 	append(out, '}', '\n')
 	return true
@@ -3764,7 +3980,7 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 			v := k + 1
 			e := -1
 			if skipped_after_false && v < len(d) && p[v] == '{' && !(len(key) == cwant_len && raw_bytes_eq(raw_data(key), raw_data(cwant), len(key))) {
-				e = fast_skip_obj_flat(d, v)
+				e = fast_skip_val(d, v, false)
 			} else {
 				e = fast_skip_val(d, v, false)
 			}
@@ -3927,18 +4143,22 @@ plan_select :: proc(s: ^Stream, root: ^Node) {
 				prefixes_ok = false
 				break
 			}
+			if at + 1 + len(key) + 1 > len(prefix_buf) {
+				prefixes_ok = false
+				break
+			}
 			for ci in 0 ..< len(key) {
 				if key[ci] == '\\' || key[ci] == 0x7f {
 					prefixes_ok = false
+					break
 				}
+			}
+			if !prefixes_ok {
+				break
 			}
 			start := at
 			prefix_buf[at] = i == 0 ? '{' : ','
 			at += 1
-			if at + len(key) + 1 > len(prefix_buf) {
-				prefixes_ok = false
-				break
-			}
 			copy(prefix_buf[at:], key)
 			at += len(key)
 			prefix_buf[at] = ':'
@@ -4065,9 +4285,105 @@ scalar_expr :: proc(n: ^Node) -> bool {
 	#partial switch n.op {
 	case .Path: return len(n.steps) == 0
 	case .Literal: return n.lit.kind == .Number
+	case .Neg: return scalar_expr(n.a)
 	case .Add, .Sub, .Mul, .Div: return scalar_expr(n.a) && scalar_expr(n.b)
 	}
 	return false
+}
+
+// Safe twin of eval for scalar_expr trees: mirrors arithmetic() type rules
+// but reports failure through ok/msg instead of calling fail().
+eval_scalar_safe :: proc(n: ^Node, input: Value, msg: ^string) -> (Value, bool) {
+	#partial switch n.op {
+	case .Path:
+		if len(n.steps) == 0 {
+			return input, true
+		}
+		return {}, false
+	case .Literal:
+		return n.lit, true
+	case .Neg:
+		v, ok_v := eval_scalar_safe(n.a, input, msg)
+		if !ok_v {
+			return {}, false
+		}
+		if v.kind == .Number {
+			return number(v.num == 0 ? 0 : -v.num), true
+		}
+		msg^ = strings.concatenate({kind_name(v.kind), " cannot be negated"}, context.temp_allocator)
+		return {}, false
+	case .Add, .Sub, .Mul, .Div:
+		a, ok_a := eval_scalar_safe(n.a, input, msg)
+		if !ok_a {
+			return {}, false
+		}
+		b, ok_b := eval_scalar_safe(n.b, input, msg)
+		if !ok_b {
+			return {}, false
+		}
+		if a.kind == .Number && b.kind == .Number {
+			if n.op == .Div && b.num == 0 {
+				msg^ = "number cannot be divided by zero"
+				return {}, false
+			}
+			#partial switch n.op {
+			case .Add: return number(a.num + b.num), true
+			case .Sub: return number(a.num - b.num), true
+			case .Mul: return number(a.num * b.num), true
+			case .Div: return number(a.num / b.num), true
+			}
+		}
+		if n.op == .Add {
+			if a.kind == .Null {
+				return b, true
+			}
+			if b.kind == .Null {
+				return a, true
+			}
+			if a.kind == b.kind {
+				#partial switch a.kind {
+				case .String, .Array, .Object: return arithmetic(n.op, a, b), true
+				}
+			}
+		}
+		msg^ = strings.concatenate({kind_name(a.kind), " and ", kind_name(b.kind), " cannot be combined"}, context.temp_allocator)
+		return {}, false
+	}
+	return {}, false
+}
+
+// One-record update with runtime errors reported instead of exiting.
+// Returns false only when the update shape is not a single name step.
+update_record_safe :: proc(root: ^Node, text: []u8, pretty: bool) -> bool {
+	if len(root.a.steps) != 1 || root.a.steps[0].is_index || root.a.steps[0].is_iterate {
+		return false
+	}
+	i := 0
+	v := parse_valid(text, &i)
+	if v.kind != .Null && v.kind != .Object {
+		report_runtime_error(strings.concatenate({"Cannot index ", kind_name(v.kind), " with string"}, context.temp_allocator))
+		g_last_rc = 5
+		return true
+	}
+	old := get_step(v, root.a.steps[0])
+	msg := ""
+	g_eval_failed = false
+	g_eval_err = ""
+	_, ok_safe := eval_scalar_safe(root.b, old, &msg)
+	g_eval_failed = false
+	g_eval_err = ""
+	if !ok_safe {
+		if msg == "" {
+			msg = "cannot compute update"
+		}
+		report_runtime_error(msg)
+		g_last_rc = 5
+		return true
+	}
+	out := update(v, root.a.steps[:], root.b)
+	emit(out, pretty, false)
+	g_last_rc = 0
+	return true
 }
 
 match_update :: proc(root: ^Node) -> bool {
@@ -4112,64 +4428,7 @@ eval_num_expr :: proc(n: ^Node, lhs: f64) -> (f64, bool) {
 
 // write_number's formatting, returned as a slice of buf instead of put().
 fmt_number :: proc(n: f64, buf: []u8) -> string {
-	if math.is_nan(n) {
-		return "null"
-	}
-	v := clamp(n, -max(f64), max(f64))
-	a := math.abs(v)
-	if math.trunc(v) == v && a < 1e15 {
-		u := u64(a)
-		end := len(buf)
-		if u == 0 {
-			end -= 1
-			buf[end] = '0'
-		} else {
-			for u > 0 {
-				end -= 1
-				buf[end] = '0' + u8(u % 10)
-				u /= 10
-			}
-		}
-		if v < 0 || math.sign_bit(v) {
-			end -= 1
-			buf[end] = '-'
-		}
-		return string(buf[end:])
-	}
-	if a < 1e9 {
-		r := math.round(v * 100)
-		if r / 100 == v {
-			nn := u64(math.abs(r))
-			whole, frac := nn / 100, nn % 100
-			end := len(buf)
-			if frac % 10 != 0 {
-				end -= 1
-				buf[end] = '0' + u8(frac % 10)
-			}
-			end -= 1
-			buf[end] = '0' + u8(frac / 10)
-			end -= 1
-			buf[end] = '.'
-			for {
-				end -= 1
-				buf[end] = '0' + u8(whole % 10)
-				whole /= 10
-				if whole == 0 {
-					break
-				}
-			}
-			if v < 0 {
-				end -= 1
-				buf[end] = '-'
-			}
-			return string(buf[end:])
-		}
-	}
-	s := strconv.write_float(buf, v, a >= 1e-4 && a < 1e21 ? 'f' : 'g', -1, 64)
-	if len(s) > 0 && s[0] == '+' {
-		s = s[1:]
-	}
-	return s
+	return format_number_jvp(n, buf)
 }
 
 // Doubles a positive simple decimal span (no sign/exponent) exactly in
@@ -4337,6 +4596,7 @@ plan_update :: proc(s: ^Stream, root: ^Node) {
 							put(tail_mul)
 							put("\n")
 						}
+						g_last_rc = 0
 						continue
 					}
 				}
@@ -4370,11 +4630,21 @@ plan_update :: proc(s: ^Stream, root: ^Node) {
 							put(tail)
 							put("\n")
 						}
+						g_last_rc = 0
 						continue
 					}
 				}
 				reset_pool()
+				g_eval_failed = false
+				g_eval_err = ""
 				result, ok := eval(root.b, parse_span(span))
+				if g_eval_failed {
+					report_runtime_error(g_eval_err)
+					g_eval_failed = false
+					g_eval_err = ""
+					g_last_rc = 5
+					continue
+				}
 				if ok {
 					// span is a slice of rec, so its offset is the pointer difference
 					at := int(uintptr(raw_data(span)) - uintptr(raw_data(rec)))
@@ -4386,9 +4656,14 @@ plan_update :: proc(s: ^Stream, root: ^Node) {
 					}
 					put(rec[at + len(span):])
 					put("\n")
+					g_last_rc = 0
 					continue
 				}
 			}
+		}
+		reset_pool()
+		if update_record_safe(root, record.text, false) {
+			continue
 		}
 		reset_pool()
 		run_general(root, record.text, false, false)
@@ -4432,6 +4707,13 @@ Group :: struct {
 span_bucket :: proc(span: string) -> (int, bool) {
 	if span == "" {
 		return 0, false
+	}
+	// Float/exponent forms (200.0, 1e2) bail to the generic path, which
+	// preserves the first element's normalized raw token.
+	for k in 0 ..< len(span) {
+		if span[k] == '.' || span[k] == 'e' || span[k] == 'E' {
+			return 0, false
+		}
 	}
 	j := span[0] == '-' ? 1 : 0
 	if j >= len(span) {
@@ -4533,6 +4815,16 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 				}
 				g_group_counts[bk] += 1
 				continue
+			}
+			// If a numeric key has float/exponent spelling (e.g. 200.0 or 1e2) that
+			// could collide with an integer bucket 0..<1024, bail to general eval so
+			// first-element representation and merging match jq exactly.
+			if len(span) > 0 && ((span[0] >= '0' && span[0] <= '9') || span[0] == '-') {
+				for ch_i in 0 ..< len(span) {
+					if span[ch_i] == '.' || span[ch_i] == 'e' || span[ch_i] == 'E' {
+						return false
+					}
+				}
 			}
 		}
 		key, is_scalar := scalar(span)
@@ -4650,12 +4942,17 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 main :: proc() {
 	compact, slurp, raw, no_fast: bool
 	filter, path: string
-	positional := 0
+	files: [dynamic]string
+	file_exit := 0
+	filter_set := false
+	end_opts := false
 	for arg in os.args[1:] {
 		switch {
-		case arg == "--no-fast":
+		case !end_opts && arg == "--":
+			end_opts = true
+		case !end_opts && arg == "--no-fast":
 			no_fast = true
-		case positional == 0 && len(arg) > 1 && arg[0] == '-' && arg[1] >= 'a' && arg[1] <= 'z':
+		case !end_opts && !filter_set && len(arg) > 1 && arg[0] == '-' && arg[1] >= 'a' && arg[1] <= 'z':
 			for f in arg[1:] {
 				switch f {
 				case 'c': compact = true
@@ -4664,22 +4961,21 @@ main :: proc() {
 				case: fail("unknown option ", arg)
 				}
 			}
-		case positional == 0:
+		case !filter_set:
 			filter = arg
-			positional = 1
-		case positional == 1:
-			path = arg
-			positional = 2
+			filter_set = true
 		case:
-			fail("too many arguments")
+			append(&files, arg)
 		}
 	}
-	if positional == 0 {
-		fail("usage: ojq [-c] [-s] [-r] [--no-fast] <filter> [file]")
+	if !filter_set {
+		fail("usage: ojq [-c] [-s] [-r] [--no-fast] [--] <filter> [file...]")
 	}
-	if path == "" {
-		path = "-"
+	if len(files) == 0 {
+		append(&files, "-")
 	}
+	path = files[0]
+	single_file := len(files) == 1
 	root, ok := parse_filter(filter)
 	if !ok {
 		fail("unsupported or invalid filter: ", filter)
@@ -4693,7 +4989,7 @@ main :: proc() {
 
 	input: Input
 	loaded := false
-	if count || group || select || update {
+	if single_file && (count || group || select || update) {
 		// regular files are streamed; anything else is loaded once
 		stream := Stream{fd = -1}
 		st: posix.stat_t
@@ -4720,17 +5016,26 @@ main :: proc() {
 		case update: plan_update(&stream, root)
 		}
 		if done {
-			flush()
+			finish()
 			return
 		}
 	}
-	if !loaded {
+	if !loaded && single_file {
 		input = load(path)
 	}
 
 	pos := 0
 	canonical: bool
 	if slurp {
+		if !single_file {
+			for f in files {
+				if !can_open(f) {
+					report_open_error(f)
+					os.exit(2)
+				}
+			}
+			input = load_many(files[:])
+		}
 		// the DOM slices into the input, so nothing is released here
 		for {
 			start, _ := next_value(input.data, &pos, &canonical) or_break
@@ -4740,16 +5045,47 @@ main :: proc() {
 		}
 		all := make_array(scratch_vals[:])
 		clear(&scratch_vals)
-		if out, has := eval(root, all); has {
+		g_eval_failed = false
+		g_eval_err = ""
+		out, has := eval(root, all)
+		if g_eval_failed {
+			report_runtime_error(g_eval_err)
+			g_last_rc = 5
+			g_eval_failed = false
+			g_eval_err = ""
+		} else if has {
 			emit(out, pretty, raw)
+			g_last_rc = 0
 		}
-	} else {
+	} else if single_file {
 		for {
 			start, end := next_value(input.data, &pos, &canonical) or_break
 			reset_pool()
 			run_general(root, input.data[start:end], pretty, raw)
 			release(&input, pos)
 		}
+	} else {
+		for f in files {
+			if !can_open(f) {
+				report_open_error(f)
+				file_exit = 2
+				continue
+			}
+			input = load(f)
+			pos = 0
+			for {
+				start, end := next_value(input.data, &pos, &canonical) or_break
+				reset_pool()
+				run_general(root, input.data[start:end], pretty, raw)
+				release(&input, pos)
+			}
+		}
 	}
 	flush()
+	if file_exit != 0 {
+		os.exit(file_exit)
+	}
+	if g_last_rc != 0 {
+		os.exit(g_last_rc)
+	}
 }

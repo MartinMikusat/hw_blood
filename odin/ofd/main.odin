@@ -160,6 +160,10 @@ glob_match_rec :: proc(pat: []u8, pi_in: int, s: []u8, si_in: int, ci: bool) -> 
 				np = pi + 2
 				for np < len(pat) && pat[np] == '*' { np += 1 }
 				if np >= len(pat) { return true }
+				if pat[np] == '/' {
+					// "**/" may match zero intermediate directories.
+					if glob_match_rec(pat, np + 1, s, si, ci) { return true }
+				}
 				for k := si; k <= len(s); k += 1 {
 					if glob_match_rec(pat, np, s, k, ci) { return true }
 				}
@@ -201,6 +205,22 @@ glob_match_rec :: proc(pat: []u8, pi_in: int, s: []u8, si_in: int, ci: bool) -> 
 	return si == len(s)
 }
 glob_match :: proc(pat, s: []u8, ci: bool) -> bool { return glob_match_rec(pat, 0, s, 0, ci) }
+glob_valid :: proc(pat: []u8) -> bool {
+	i := 0
+	for i < len(pat) {
+		switch pat[i] {
+		case '\\':
+			i += 2
+		case '[':
+			_, ni, closed := glob_class_match(pat, i, 0, false)
+			if !closed { return false }
+			i = ni
+		case:
+			i += 1
+		}
+	}
+	return true
+}
 
 // ---------- ignore rules ----------
 Rule_Kind :: enum { All, Literal, Suffix, Prefix, Glob }
@@ -383,6 +403,7 @@ Rx_Compiler :: struct {
 	pat:     []u8,
 	pos:     int,
 	ci:      bool,
+	err:     bool,
 }
 
 rx_new_state :: proc(c: ^Rx_Compiler, kind: Rx_Kind) -> int {
@@ -419,8 +440,9 @@ rx_parse_class :: proc(c: ^Rx_Compiler) -> int {
 	if c.pos < len(c.pat) && c.pat[c.pos] == '^' { cls.neg = true; c.pos += 1 }
 	ranges: [dynamic][2]u8
 	first := true
+	closed := false
 	for c.pos < len(c.pat) {
-		if c.pat[c.pos] == ']' && !first { c.pos += 1; break }
+		if c.pat[c.pos] == ']' && !first { c.pos += 1; closed = true; break }
 		first = false
 		if c.pat[c.pos] == '\\' && c.pos + 1 < len(c.pat) {
 			nx := c.pat[c.pos + 1]
@@ -440,6 +462,7 @@ rx_parse_class :: proc(c: ^Rx_Compiler) -> int {
 			append(&ranges, [2]u8{lo, lo})
 		}
 	}
+	if !closed { c.err = true }
 	cls.ranges = ranges[:]
 	append(&c.classes, cls)
 	return len(c.classes) - 1
@@ -454,7 +477,11 @@ rx_parse_atom :: proc(c: ^Rx_Compiler) -> Rx_Frag {
 		c.pos += 1
 		if c.pos + 1 < len(c.pat) && c.pat[c.pos] == '?' && c.pat[c.pos + 1] == ':' { c.pos += 2 }
 		f := rx_parse_alt(c)
-		if c.pos < len(c.pat) && c.pat[c.pos] == ')' { c.pos += 1 }
+		if c.pos < len(c.pat) && c.pat[c.pos] == ')' {
+			c.pos += 1
+		} else {
+			c.err = true
+		}
 		return f
 	}
 	if ch == '[' {
@@ -589,7 +616,12 @@ rx_parse_repeat :: proc(c: ^Rx_Compiler) -> Rx_Frag {
 	case '{':
 		lo, hi, valid := rx_try_brace(c)
 		if !valid { return atom }
-		if hi < lo { hi = lo }
+		end_pos := c.pos
+		if hi >= 0 && hi < lo {
+			c.err = true
+			c.pos = end_pos
+			return atom
+		}
 		if lo > 100 { lo = 100 }
 		if hi > 100 { hi = 100 }
 		// rebuild: lo copies, then star (hi<0) or (hi-lo) optional copies
@@ -609,19 +641,21 @@ rx_parse_repeat :: proc(c: ^Rx_Compiler) -> Rx_Frag {
 				result = rx_concat(c, result, rx_opt(c, rx_parse_atom(c)))
 			}
 		}
+		c.pos = end_pos
 		return result
 	}
 	return atom
 }
-rx_compile :: proc(pat: []u8, ci: bool) -> (states: []Rx_State, classes: []Rx_Class, start: int) {
+rx_compile :: proc(pat: []u8, ci: bool) -> (states: []Rx_State, classes: []Rx_Class, start: int, ok: bool) {
 	c: Rx_Compiler
 	c.pat = pat
 	c.ci = ci
 	reserve(&c.states, len(pat) * 2 + 4)
 	f := rx_parse_alt(&c)
+	if c.err || c.pos != len(c.pat) { return nil, nil, -1, false }
 	m := rx_new_state(&c, .Match)
 	rx_patch(&c, f.outs[:], m)
-	return c.states[:], c.classes[:], f.start
+	return c.states[:], c.classes[:], f.start, true
 }
 rx_class_match :: proc(cls: ^Rx_Class, b_in: u8, ci: bool) -> bool {
 	b := b_in
@@ -728,6 +762,7 @@ Root_Info :: struct {
 	fs:      string, // path used to open ("." or as given)
 	display: string, // prefix when explicit_root ("" ; "/" handled as "")
 	chain:   ^Ignore_Node,
+	in_git:  bool,
 }
 Config :: struct {
 	hidden:        bool,
@@ -744,8 +779,9 @@ Config :: struct {
 	rx_classes:    []Rx_Class,
 	rx_start:      int,
 	extensions:    [dynamic][]u8, // lowercased, no dot
-	type_mask:     u32, // 1 file, 2 dir, 4 link; 0 = any
-	max_depth:     int, // 0 = unlimited
+	type_mask:     u32, // 1 file, 2 dir, 4 link, 8 exec, 16 empty; 0 = any
+	max_depth:     int, // 0 = unlimited unless has_max_depth
+	has_max_depth: bool,
 	threads:       int, // 0 = auto
 	explicit_root: bool,
 	exclude_rules: []Ignore_Rule,
@@ -759,6 +795,7 @@ Task :: struct {
 	ignore:   ^Ignore_Node,
 	root_idx: int,
 	fd:       c.int, // pre-opened dir fd (openat from parent), -1 = open by path
+	in_git:   bool,
 }
 Raw_Rec :: struct {
 	name_off: int,
@@ -773,6 +810,7 @@ Worker :: struct #align(128) {
 	rel_scratch: [dynamic]u8,
 	path_scratch: [dynamic]u8,
 	tmp_scratch: [dynamic]u8,
+	full_scratch: [dynamic]u8,
 	file_buf:    [dynamic]u8,
 	sub_tasks:   [dynamic]Task,
 	raw_buf:     []u8,
@@ -826,6 +864,7 @@ init_worker :: proc(w: ^Worker) {
 	w.rel_arena_next = 8192
 	reserve(&w.path_scratch, 1024)
 	reserve(&w.tmp_scratch, 256)
+	reserve(&w.full_scratch, 1024)
 	reserve(&w.file_buf, 16384)
 	reserve(&w.sub_tasks, 64)
 	if g_cfg.pat_kind == .Regex {
@@ -840,7 +879,11 @@ write_all_stdout :: proc(data: []u8) {
 	for off < len(data) {
 		rem := len(data) - off
 		n := int(sys_write(1, rawptr(&data[off]), c.size_t(rem)))
-		if n <= 0 { break }
+		if n < 0 {
+			if posix.errno() == .EINTR { continue }
+			break
+		}
+		if n == 0 { break }
 		off += n
 	}
 }
@@ -884,15 +927,20 @@ try_child_fd :: proc(dirfd: c.int, name: cstring) -> c.int {
 emit_entry :: proc(w: ^Worker, name: []u8, is_dir: bool) {
 	plen := len(w.out_prefix)
 	nlen := len(name)
+	dash := !g_cfg.explicit_root && plen == 0 && nlen > 0 && name[0] == '-'
 	line_len := plen + nlen + 1
+	if dash { line_len += 2 }
 	if is_dir { line_len += 1 }
 	n := len(w.out_buf)
 	if n + line_len > 65536 { flush_worker(w); n = 0 }
 	non_zero_resize(&w.out_buf, n + line_len)
 	dst := w.out_buf[n:]
-	copy(dst, w.out_prefix[:])
-	copy(dst[plen:], name)
-	p := plen + nlen
+	p := 0
+	if dash { dst[0] = '.'; dst[1] = '/'; p = 2 }
+	copy(dst[p:], w.out_prefix[:])
+	p += plen
+	copy(dst[p:], name)
+	p += nlen
 	if is_dir { dst[p] = '/'; p += 1 }
 	dst[p] = '\n'
 	if len(w.out_buf) >= 60000 { flush_worker(w) }
@@ -965,13 +1013,14 @@ new_ignore_node :: proc(level: int, dir_rel, prefix: string, rules: []Ignore_Rul
 	return n
 }
 // Load .gitignore/.ignore/.fdignore of one directory, but only names seen in its listing.
-load_dir_ignore :: proc(w: ^Worker, fd: c.int, base_len: int, task: Task, seen_gitignore, seen_ignore, seen_fdignore: bool) -> ^Ignore_Node {
+load_dir_ignore :: proc(w: ^Worker, fd: c.int, base_len: int, task: Task, seen_gitignore, seen_ignore, seen_fdignore, in_git: bool) -> ^Ignore_Node {
 	chain := task.ignore
 	names := [3][]u8{{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}, {'.', 'i', 'g', 'n', 'o', 'r', 'e'}, {'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}}
 	cnames := [3]string{".gitignore", ".ignore", ".fdignore"}
 	seen := [3]bool{seen_gitignore, seen_ignore, seen_fdignore}
 	for k in 0 ..< 3 {
 		if !seen[k] { continue }
+		if k == 0 && !in_git { continue }
 		content: []u8
 		ok: bool
 		if fd >= 0 {
@@ -1033,8 +1082,8 @@ make_abs_root :: proc(root_fs: string) -> [dynamic]string {
 
 // Parent chain for one root: .git/info/exclude at repo boundary + .gitignore/
 // .ignore/.fdignore of ancestors strictly above the root (root's own files are
-// loaded during the walk). Stops at the first ancestor containing .git.
-build_root_chain :: proc(root_fs: string) -> ^Ignore_Node {
+// loaded during the walk). .gitignore is only active inside a git repository.
+build_root_chain :: proc(root_fs: string) -> (head: ^Ignore_Node, in_git: bool) {
 	w := new(Worker)
 	init_worker(w)
 	segs := make_abs_root(root_fs)
@@ -1049,10 +1098,11 @@ build_root_chain :: proc(root_fs: string) -> ^Ignore_Node {
 		base_len := len(w.path_scratch)
 		if path_exists_suffix(w, base_len, []u8{'/', '.', 'g', 'i', 't'}) { boundary = i; break }
 	}
-	if boundary < 0 { return nil }
-	head: ^Ignore_Node = nil
-	// 1) boundary .git/info/exclude (lowest priority)
-	{
+	in_git = boundary >= 0
+	start_lvl := 0
+	if in_git {
+		start_lvl = boundary
+		// 1) boundary .git/info/exclude (lowest priority)
 		set_path_base(w, []u8{'/'})
 		for k in 0 ..< boundary {
 			if k > 0 { append(&w.path_scratch, '/') }
@@ -1068,9 +1118,9 @@ build_root_chain :: proc(root_fs: string) -> ^Ignore_Node {
 			}
 		}
 	}
-	// 2) ancestors boundary .. R-1, shallow to deep
+	// 2) ancestors start_lvl .. R-1, shallow to deep
 	names := [3][]u8{{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}, {'.', 'i', 'g', 'n', 'o', 'r', 'e'}, {'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}}
-	for lvl in boundary ..< R {
+	for lvl in start_lvl ..< R {
 		set_path_base(w, []u8{'/'})
 		for k in 0 ..< lvl {
 			if k > 0 { append(&w.path_scratch, '/') }
@@ -1078,6 +1128,7 @@ build_root_chain :: proc(root_fs: string) -> ^Ignore_Node {
 		}
 		base_len := len(w.path_scratch)
 		for k in 0 ..< 3 {
+			if k == 0 && !in_git { continue }
 			content, ok := read_named_file(w, base_len, names[k])
 			if !ok { continue }
 			rules := parse_ignore_content(content)
@@ -1086,7 +1137,7 @@ build_root_chain :: proc(root_fs: string) -> ^Ignore_Node {
 			}
 		}
 	}
-	return head
+	return head, in_git
 }
 
 // ---------- entry filtering ----------
@@ -1104,7 +1155,22 @@ substring_match :: proc(subj, needle: []u8, ci: bool) -> bool {
 	}
 	return false
 }
-pattern_match :: proc(w: ^Worker, child_rel, name: []u8) -> bool {
+pattern_match :: proc(w: ^Worker, root: ^Root_Info, child_rel, name: []u8) -> bool {
+	full: []u8
+	if g_cfg.full_path {
+		clear(&w.full_scratch)
+		if g_cfg.explicit_root {
+			if len(root.display) > 0 { append(&w.full_scratch, ..bytes_of(root.display)) }
+			append(&w.full_scratch, '/')
+		} else {
+			append(&w.full_scratch, '.')
+			append(&w.full_scratch, '/')
+		}
+		append(&w.full_scratch, ..child_rel)
+		full = w.full_scratch[:]
+	}
+	subj := name
+	if g_cfg.full_path { subj = full }
 	switch g_cfg.pat_kind {
 	case .Empty:
 		return true
@@ -1112,21 +1178,21 @@ pattern_match :: proc(w: ^Worker, child_rel, name: []u8) -> bool {
 		if g_cfg.pattern_ci {
 			needle := g_cfg.pattern_lower
 			if needle == nil { needle = g_cfg.pattern }
-			return substring_match(child_rel_or_name(child_rel, name), needle, true)
+			return substring_match(subj, needle, true)
 		}
-		return substring_match(child_rel_or_name(child_rel, name), g_cfg.pattern, false)
+		return substring_match(subj, g_cfg.pattern, false)
 	case .Regex:
-		return nfa_match(w, child_rel_or_name(child_rel, name))
+		return nfa_match(w, subj)
 	case .Glob:
-		subj := name
-		if contains_b(g_cfg.pattern, '/') { subj = child_rel }
-		return glob_match(g_cfg.pattern, subj, g_cfg.pattern_ci)
+		if g_cfg.full_path {
+			return glob_match(g_cfg.pattern, full, g_cfg.pattern_ci)
+		}
+		if contains_b(g_cfg.pattern, '/') {
+			return glob_match(g_cfg.pattern, child_rel, g_cfg.pattern_ci)
+		}
+		return glob_match(g_cfg.pattern, name, g_cfg.pattern_ci)
 	}
 	return true
-}
-child_rel_or_name :: proc(child_rel, name: []u8) -> []u8 {
-	if g_cfg.full_path { return child_rel }
-	return name
 }
 ext_ok :: #force_inline proc(name: []u8, is_dir: bool) -> bool {
 	next := len(g_cfg.extensions)
@@ -1136,33 +1202,91 @@ ext_ok :: #force_inline proc(name: []u8, is_dir: bool) -> bool {
 	if next == 1 {
 		want := g_cfg.extensions[0]
 		wl := len(want)
-		for j in 0 ..< wl { if want[j] == '.' { return false } }
+		compound := false
+		for j in 0 ..< wl { if want[j] == '.' { compound = true; break } }
+		if !compound {
+			if nl <= wl + 1 { return false }
+			if name[nl - wl - 1] != '.' { return false }
+			off := nl - wl
+			for j in 0 ..< wl {
+				if lower_ascii(name[off + j]) != want[j] { return false }
+			}
+			return true
+		}
 		if nl <= wl + 1 { return false }
-		if name[nl - wl - 1] != '.' { return false }
 		off := nl - wl
+		if name[off - 1] != '.' { return false }
 		for j in 0 ..< wl {
 			if lower_ascii(name[off + j]) != want[j] { return false }
 		}
 		return true
 	}
-	dot := -1
-	for i in 0 ..< nl { if name[i] == '.' { dot = i } }
-	if dot <= 0 || dot == nl - 1 { return false }
-	ext := name[dot + 1:]
 	for i in 0 ..< next {
-		if eq_ci(ext, g_cfg.extensions[i]) { return true }
+		want := g_cfg.extensions[i]
+		wl := len(want)
+		if nl <= wl + 1 { continue }
+		off := nl - wl
+		if name[off - 1] != '.' { continue }
+		ok := true
+		for j in 0 ..< wl {
+			if lower_ascii(name[off + j]) != want[j] { ok = false; break }
+		}
+		if ok { return true }
 	}
 	return false
 }
-type_ok :: #force_inline proc(objtype: u32) -> bool {
-	if g_cfg.type_mask == 0 { return true }
+dir_is_empty :: proc(dirfd: posix.FD, cname: cstring) -> bool {
+	fd := sys_openat(c.int(dirfd), cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+	if fd < 0 { return false }
+	defer sys_close(fd)
+	buf: [1024]u8 = ---
+	base: i64 = 0
+	for {
+		n := int(getdirentries64(fd, rawptr(&buf[0]), c.size_t(len(buf)), &base))
+		if n <= 0 { return n == 0 }
+		off := 0
+		for off + 21 <= n {
+			old_off := off
+			reclen := int(intrinsics.unaligned_load((^u16)(&buf[old_off + 16])))
+			if reclen < 21 || old_off + reclen > n { break }
+			off = old_off + reclen
+			namlen := int(intrinsics.unaligned_load((^u16)(&buf[old_off + 18])))
+			name_off := old_off + 21
+			if namlen == 0 || name_off + namlen >= old_off + reclen { continue }
+			if buf[name_off + namlen] != 0 { continue }
+			if namlen == 1 && buf[name_off] == '.' { continue }
+			if namlen == 2 && buf[name_off] == '.' && buf[name_off + 1] == '.' { continue }
+			return false
+		}
+	}
+}
+type_ok :: #force_inline proc(dirfd: posix.FD, cname: cstring, objtype: u32) -> bool {
+	mask := g_cfg.type_mask
+	if mask == 0 { return true }
 	bit: u32 = 0
 	switch objtype {
 	case VREG: bit = 1
 	case VDIR: bit = 2
 	case VLNK: bit = 4
 	}
-	return bit != 0 && (g_cfg.type_mask & bit) != 0
+	if bit != 0 && (mask & bit) != 0 { return true }
+	if (mask & 8) != 0 && objtype == VREG {
+		st: posix.stat_t
+		if posix.fstatat(dirfd, cname, &st, posix.AT_Flags{.SYMLINK_NOFOLLOW}) == .OK {
+			if posix.S_ISREG(st.st_mode) && (u32(st.st_mode) & 0o111) != 0 { return true }
+		}
+	}
+	if (mask & 16) != 0 {
+		if objtype == VREG {
+			st: posix.stat_t
+			if posix.fstatat(dirfd, cname, &st, posix.AT_Flags{.SYMLINK_NOFOLLOW}) == .OK {
+				if posix.S_ISREG(st.st_mode) && st.st_size == 0 { return true }
+			}
+		} else if objtype == VDIR {
+			if dir_is_empty(dirfd, cname) { return true }
+		}
+	}
+	return false
 }
 name_is :: proc(name: []u8, lit: []u8) -> bool { return eq_bytes(name, lit) }
 
@@ -1183,7 +1307,7 @@ dirent_objtype :: #force_inline proc(dirfd: posix.FD, name: cstring, dtype: u8) 
 	return 0
 }
 
-collect_general_chunk :: proc(w: ^Worker, dfd: posix.FD, buf: []u8, n: int, seen_gitignore, seen_ignore, seen_fdignore: ^bool) {
+collect_general_chunk :: proc(w: ^Worker, dfd: posix.FD, buf: []u8, n: int, seen_git, seen_gitignore, seen_ignore, seen_fdignore: ^bool) {
 	off := 0
 	for off + 21 <= n {
 		old_off := off
@@ -1202,7 +1326,7 @@ collect_general_chunk :: proc(w: ^Worker, dfd: posix.FD, buf: []u8, n: int, seen
 		append(&w.dir_buf, ..name)
 		append(&w.dir_buf, u8(0))
 		append(&w.recs, Raw_Rec{name_off = name_off, name_len = namlen, objtype = objtype})
-		if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore^ = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore^ = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore^ = true }
+		if name_is(name, []u8{'.', 'g', 'i', 't'}) { seen_git^ = true } else if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore^ = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore^ = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore^ = true }
 	}
 }
 
@@ -1268,13 +1392,13 @@ process_dir :: proc(w: ^Worker, task: Task) {
 				if raw_buf[name_off + namlen] != 0 { continue }
 				name := raw_buf[name_off : name_off + namlen]
 				if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
-				objtype := dirent_objtype(dfd, cast(cstring)(&raw_buf[name_off]), dtype)
+				cname := cast(cstring)(&raw_buf[name_off])
+				objtype := dirent_objtype(dfd, cname, dtype)
 				is_dir := objtype == VDIR
-				if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 				if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
-				if g_cfg.max_depth > 0 && entry_depth_fast > g_cfg.max_depth { continue }
-				if !is_dir && (!type_ok(objtype) || !ext_ok(name, false)) { continue }
-				if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, name, name) { continue }
+				if g_cfg.has_max_depth && entry_depth_fast > g_cfg.max_depth { continue }
+				if !is_dir && (!type_ok(dfd, cname, objtype) || !ext_ok(name, false)) { continue }
+				if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, root, name, name) { continue }
 				child_rel := name
 				built_rel := false
 				if len(g_cfg.exclude_rules) > 0 || g_cfg.full_path || (g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) {
@@ -1286,11 +1410,11 @@ process_dir :: proc(w: ^Worker, task: Task) {
 				if built_rel && len(g_cfg.exclude_rules) > 0 {
 					if eval_excludes(child_rel, name, is_dir) { continue }
 				}
-				if pattern_match(w, child_rel, name) && type_ok(objtype) && ext_ok(name, is_dir) {
+				if pattern_match(w, root, child_rel, name) && type_ok(dfd, cname, objtype) && ext_ok(name, is_dir) {
 					emit_entry(w, name, is_dir)
 				}
-				if is_dir && (g_cfg.max_depth == 0 || entry_depth_fast < g_cfg.max_depth) {
-					child_fd := try_child_fd(fd, cast(cstring)(&raw_buf[name_off]))
+				if is_dir && (!g_cfg.has_max_depth || entry_depth_fast < g_cfg.max_depth) {
+					child_fd := try_child_fd(fd, cname)
 					if !built_rel {
 						non_zero_resize(&w.rel_scratch, rel_base_fast)
 						append(&w.rel_scratch, ..name)
@@ -1299,6 +1423,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 					append(&w.sub_tasks, Task{
 						rel = worker_clone_rel(w, child_rel), depth = entry_depth_fast,
 						ignore = task.ignore, root_idx = task.root_idx, fd = child_fd,
+						in_git = task.in_git,
 					})
 				}
 			}
@@ -1317,6 +1442,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		n2 = int(getdirentries64(fd, rawptr(&raw_buf[n1]), c.size_t(rem), &base))
 	}
 	if rem >= 2048 && n2 <= 0 {
+		seen_git := false
 		seen_gitignore := false
 		seen_ignore := false
 		seen_fdignore := false
@@ -1332,11 +1458,12 @@ process_dir :: proc(w: ^Worker, task: Task) {
 			if raw_buf[name_off] != '.' { continue }
 			if raw_buf[name_off + namlen] != 0 { continue }
 			name := raw_buf[name_off : name_off + namlen]
-			if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore = true }
+			if name_is(name, []u8{'.', 'g', 'i', 't'}) { seen_git = true } else if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore = true }
 		}
+		dir_in_git := task.in_git || seen_git
 		chain := task.ignore
 		if seen_gitignore || seen_ignore || seen_fdignore {
-			chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
+			chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore, dir_in_git)
 		}
 		entry_depth := task.depth + 1
 		clear(&w.rel_scratch)
@@ -1358,13 +1485,13 @@ process_dir :: proc(w: ^Worker, task: Task) {
 			if raw_buf[name_off + namlen] != 0 { continue }
 			name := raw_buf[name_off : name_off + namlen]
 			if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
-			objtype := dirent_objtype(dfd, cast(cstring)(&raw_buf[name_off]), dtype)
+			cname := cast(cstring)(&raw_buf[name_off])
+			objtype := dirent_objtype(dfd, cname, dtype)
 			is_dir := objtype == VDIR
-			if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 			if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
-			if g_cfg.max_depth > 0 && entry_depth > g_cfg.max_depth { continue }
-			if !is_dir && (!type_ok(objtype) || !ext_ok(name, false)) { continue }
-			if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, name, name) { continue }
+			if g_cfg.has_max_depth && entry_depth > g_cfg.max_depth { continue }
+			if !is_dir && (!type_ok(dfd, cname, objtype) || !ext_ok(name, false)) { continue }
+			if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, root, name, name) { continue }
 			non_zero_resize(&w.rel_scratch, rel_base)
 			append(&w.rel_scratch, ..name)
 			child_rel := w.rel_scratch[:]
@@ -1374,17 +1501,18 @@ process_dir :: proc(w: ^Worker, task: Task) {
 			if len(g_cfg.exclude_rules) > 0 {
 				if eval_excludes(child_rel, name, is_dir) { continue }
 			}
-			if pattern_match(w, child_rel, name) && type_ok(objtype) && ext_ok(name, is_dir) {
+			if pattern_match(w, root, child_rel, name) && type_ok(dfd, cname, objtype) && ext_ok(name, is_dir) {
 				emit_entry(w, name, is_dir)
 			}
-			if is_dir && (g_cfg.max_depth == 0 || entry_depth < g_cfg.max_depth) {
-				child_fd := try_child_fd(fd, cast(cstring)(&raw_buf[name_off]))
+			if is_dir && (!g_cfg.has_max_depth || entry_depth < g_cfg.max_depth) {
+				child_fd := try_child_fd(fd, cname)
 				append(&w.sub_tasks, Task{
 					rel      = worker_clone_rel(w, child_rel),
 					depth    = entry_depth,
 					ignore   = chain,
 					root_idx = task.root_idx,
 					fd       = child_fd,
+					in_git   = dir_in_git,
 				})
 			}
 		}
@@ -1393,21 +1521,23 @@ process_dir :: proc(w: ^Worker, task: Task) {
 	// Fallback for huge directories (> raw_buf - 2048): copy into dir_buf/recs.
 	clear(&w.recs)
 	clear(&w.dir_buf)
+	seen_git := false
 	seen_gitignore := false
 	seen_ignore := false
 	seen_fdignore := false
-	collect_general_chunk(w, dfd, raw_buf, n1, &seen_gitignore, &seen_ignore, &seen_fdignore)
+	collect_general_chunk(w, dfd, raw_buf, n1, &seen_git, &seen_gitignore, &seen_ignore, &seen_fdignore)
 	if n2 > 0 {
-		collect_general_chunk(w, dfd, raw_buf[n1:], n2, &seen_gitignore, &seen_ignore, &seen_fdignore)
+		collect_general_chunk(w, dfd, raw_buf[n1:], n2, &seen_git, &seen_gitignore, &seen_ignore, &seen_fdignore)
 	}
 	for {
 		n := int(getdirentries64(fd, rawptr(&raw_buf[0]), c.size_t(len(raw_buf)), &base))
 		if n <= 0 { break }
-		collect_general_chunk(w, dfd, raw_buf, n, &seen_gitignore, &seen_ignore, &seen_fdignore)
+		collect_general_chunk(w, dfd, raw_buf, n, &seen_git, &seen_gitignore, &seen_ignore, &seen_fdignore)
 	}
+	dir_in_git := task.in_git || seen_git
 	chain := task.ignore
 	if seen_gitignore || seen_ignore || seen_fdignore {
-		chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
+		chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore, dir_in_git)
 	}
 	entry_depth := task.depth + 1
 	clear(&w.rel_scratch)
@@ -1420,11 +1550,11 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		rec := &w.recs[ri]
 		name := w.dir_buf[rec.name_off:rec.name_off + rec.name_len]
 		is_dir := rec.objtype == VDIR
-		if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 		if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
-		if g_cfg.max_depth > 0 && entry_depth > g_cfg.max_depth { continue }
-		if !is_dir && (!type_ok(rec.objtype) || !ext_ok(name, false)) { continue }
-		if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, name, name) { continue }
+		if g_cfg.has_max_depth && entry_depth > g_cfg.max_depth { continue }
+		cname := transmute(cstring)(rawptr(&w.dir_buf[rec.name_off]))
+		if !is_dir && (!type_ok(dfd, cname, rec.objtype) || !ext_ok(name, false)) { continue }
+		if !is_dir && !g_cfg.full_path && !(g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) && !pattern_match(w, root, name, name) { continue }
 		// child_rel scratch = task.rel + "/" + name (or name at root)
 		non_zero_resize(&w.rel_scratch, rel_base)
 		append(&w.rel_scratch, ..name)
@@ -1435,17 +1565,18 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		if len(g_cfg.exclude_rules) > 0 {
 			if eval_excludes(child_rel, name, is_dir) { continue }
 		}
-		if pattern_match(w, child_rel, name) && type_ok(rec.objtype) && ext_ok(name, is_dir) {
+		if pattern_match(w, root, child_rel, name) && type_ok(dfd, cname, rec.objtype) && ext_ok(name, is_dir) {
 			emit_entry(w, name, is_dir)
 		}
-		if is_dir && (g_cfg.max_depth == 0 || entry_depth < g_cfg.max_depth) {
-			child_fd := try_child_fd(c.int(dfd), transmute(cstring)(rawptr(&w.dir_buf[rec.name_off])))
+		if is_dir && (!g_cfg.has_max_depth || entry_depth < g_cfg.max_depth) {
+			child_fd := try_child_fd(c.int(dfd), cname)
 			sub := Task{
 				rel      = worker_clone_rel(w, child_rel),
 				depth    = entry_depth,
 				ignore   = chain,
 				root_idx = task.root_idx,
 				fd       = child_fd,
+				in_git   = dir_in_git,
 			}
 			append(&w.sub_tasks, sub)
 		}
@@ -1553,7 +1684,7 @@ run_single :: proc() {
 	stack: [dynamic]Task
 	reserve(&stack, 128)
 	for i in 0 ..< len(g_cfg.roots) {
-		append(&stack, Task{rel = "", depth = 0, ignore = g_cfg.roots[i].chain, root_idx = i, fd = -1})
+		append(&stack, Task{rel = "", depth = 0, ignore = g_cfg.roots[i].chain, root_idx = i, fd = -1, in_git = g_cfg.roots[i].in_git})
 	}
 	for len(stack) > 0 {
 		task := pop(&stack)
@@ -1568,7 +1699,7 @@ run_multi :: proc(nthreads: int) {
 	g_nthreads = nthreads
 	reserve(&g_shared.queue, 1024)
 	for i in 0 ..< len(g_cfg.roots) {
-		append(&g_shared.queue, Task{rel = "", depth = 0, ignore = g_cfg.roots[i].chain, root_idx = i, fd = -1})
+		append(&g_shared.queue, Task{rel = "", depth = 0, ignore = g_cfg.roots[i].chain, root_idx = i, fd = -1, in_git = g_cfg.roots[i].in_git})
 	}
 	sync.atomic_store_explicit(&g_shared.queue_len, len(g_shared.queue), .Relaxed)
 	workers := make([]Worker, nthreads)
@@ -1605,10 +1736,20 @@ arg_fail :: proc(msg: string) -> ! {
 	err_write(msg)
 	os.exit(2)
 }
-arg_next_val :: proc(cur: string, has_eq: bool, args: []string, idx: ^int) -> string {
-	if has_eq { return cur }
-	if idx^ < len(args) { v := args[idx^]; idx^ += 1; return v }
-	return ""
+arg_next_val :: proc(cur: string, has_eq: bool, args: []string, idx: ^int) -> (string, bool) {
+	if has_eq { return cur, true }
+	if idx^ < len(args) { v := args[idx^]; idx^ += 1; return v, true }
+	return "", false
+}
+parse_uint_arg :: proc(v: string) -> (n: int, ok: bool) {
+	b := bytes_of(v)
+	if len(b) == 0 { return 0, false }
+	n = 0
+	for i in 0 ..< len(b) {
+		if !is_digit_ascii(b[i]) { return 0, false }
+		n = n * 10 + int(b[i] - '0')
+	}
+	return n, true
 }
 apply_extension :: proc(v: string) {
 	b := bytes_of(v)
@@ -1617,7 +1758,19 @@ apply_extension :: proc(v: string) {
 }
 apply_type :: proc(v: string) {
 	s := v
-	if s == "f" || s == "file" { g_cfg.type_mask |= 1 } else if s == "d" || s == "directory" || s == "dir" { g_cfg.type_mask |= 2 } else if s == "l" || s == "symlink" { g_cfg.type_mask |= 4 }
+	if s == "f" || s == "file" {
+		g_cfg.type_mask |= 1
+	} else if s == "d" || s == "directory" || s == "dir" {
+		g_cfg.type_mask |= 2
+	} else if s == "l" || s == "symlink" {
+		g_cfg.type_mask |= 4
+	} else if s == "x" || s == "executable" {
+		g_cfg.type_mask |= 8
+	} else if s == "e" || s == "empty" {
+		g_cfg.type_mask |= 16
+	} else {
+		arg_fail("ofd: unknown file type\n")
+	}
 }
 parse_args :: proc() -> bool {
 	g_cfg.ci_explicit = -1
@@ -1648,11 +1801,31 @@ parse_args :: proc() -> bool {
 			case "--fixed-strings": g_cfg.fixed_strings = true
 			case "--ignore-case": g_cfg.ci_explicit = 1
 			case "--case-sensitive": g_cfg.ci_explicit = 0
-			case "--extension": apply_extension(arg_next_val(val, has_eq, args, &i))
-			case "--type": apply_type(arg_next_val(val, has_eq, args, &i))
-			case "--threads": g_cfg.threads = atoi_b(bytes_of(arg_next_val(val, has_eq, args, &i)))
-			case "--max-depth": g_cfg.max_depth = atoi_b(bytes_of(arg_next_val(val, has_eq, args, &i)))
-			case "--exclude": append(&excludes_raw, arg_next_val(val, has_eq, args, &i))
+			case "--extension":
+				ext_v, ext_okv := arg_next_val(val, has_eq, args, &i)
+				if !ext_okv { arg_fail("ofd: option requires a value\n") }
+				apply_extension(ext_v)
+			case "--type":
+				type_v, type_okv := arg_next_val(val, has_eq, args, &i)
+				if !type_okv { arg_fail("ofd: option requires a value\n") }
+				apply_type(type_v)
+			case "--threads":
+				threads_v, threads_ok := arg_next_val(val, has_eq, args, &i)
+				if !threads_ok { arg_fail("ofd: option requires a value\n") }
+				threads_n, threads_nok := parse_uint_arg(threads_v)
+				if !threads_nok { arg_fail("ofd: invalid thread count\n") }
+				g_cfg.threads = threads_n
+			case "--max-depth":
+				depth_v, depth_ok := arg_next_val(val, has_eq, args, &i)
+				if !depth_ok { arg_fail("ofd: option requires a value\n") }
+				depth_n, depth_nok := parse_uint_arg(depth_v)
+				if !depth_nok { arg_fail("ofd: invalid max depth\n") }
+				g_cfg.max_depth = depth_n
+				g_cfg.has_max_depth = true
+			case "--exclude":
+				excl_v, excl_ok := arg_next_val(val, has_eq, args, &i)
+				if !excl_ok { arg_fail("ofd: option requires a value\n") }
+				append(&excludes_raw, excl_v)
 			case "--help": write_all_stdout(bytes_of(USAGE)); os.exit(0)
 			case "--version": write_all_stdout([]u8{'o', 'f', 'd', ' ', '0', '.', '1', '.', '0', '\n'}); os.exit(0)
 			case: arg_fail("ofd: unknown option\n")
@@ -1677,12 +1850,27 @@ parse_args :: proc() -> bool {
 				case 'V': write_all_stdout([]u8{'o', 'f', 'd', ' ', '0', '.', '1', '.', '0', '\n'}); os.exit(0)
 				case 'e', 't', 'j', 'd', 'E':
 					v := ""
-					if j < len(a) { v = a[j:]; j = len(a) } else if i < len(args) { v = args[i]; i += 1 }
+					if j < len(a) {
+						v = a[j:]
+						j = len(a)
+					} else if i < len(args) {
+						v = args[i]
+						i += 1
+					} else {
+						arg_fail("ofd: option requires a value\n")
+					}
 					switch ch {
 					case 'e': apply_extension(v)
 					case 't': apply_type(v)
-					case 'j': g_cfg.threads = atoi_b(bytes_of(v))
-					case 'd': g_cfg.max_depth = atoi_b(bytes_of(v))
+					case 'j':
+						jn, jok := parse_uint_arg(v)
+						if !jok { arg_fail("ofd: invalid thread count\n") }
+						g_cfg.threads = jn
+					case 'd':
+						dn, dok := parse_uint_arg(v)
+						if !dok { arg_fail("ofd: invalid max depth\n") }
+						g_cfg.max_depth = dn
+						g_cfg.has_max_depth = true
 					case 'E': append(&excludes_raw, v)
 					}
 				case: arg_fail("ofd: unknown option\n")
@@ -1720,6 +1908,14 @@ parse_args :: proc() -> bool {
 	if len(g_cfg.pattern) == 0 {
 		g_cfg.pat_kind = .Empty
 	} else if g_cfg.glob_mode {
+		if contains_b(g_cfg.pattern, '/') && !g_cfg.full_path {
+			err_write("ofd: the search pattern contains a path-separation character; use -p/--full-path or omit the path\n")
+			os.exit(1)
+		}
+		if !glob_valid(g_cfg.pattern) {
+			err_write("ofd: invalid glob pattern\n")
+			os.exit(1)
+		}
 		g_cfg.pat_kind = .Glob
 	} else if g_cfg.fixed_strings {
 		g_cfg.pat_kind = .Literal
@@ -1732,7 +1928,11 @@ parse_args :: proc() -> bool {
 		}
 		if has_meta {
 			g_cfg.pat_kind = .Regex
-			st, cl, start := rx_compile(g_cfg.pattern, g_cfg.pattern_ci)
+			st, cl, start, ok := rx_compile(g_cfg.pattern, g_cfg.pattern_ci)
+			if !ok {
+				err_write("ofd: invalid regex pattern\n")
+				os.exit(1)
+			}
 			g_cfg.rx_states = st
 			g_cfg.rx_classes = cl
 			g_cfg.rx_start = start
@@ -1754,15 +1954,34 @@ parse_args :: proc() -> bool {
 	// parent ignore chains per root
 	if !g_cfg.no_ignore {
 		for k in 0 ..< len(g_cfg.roots) {
-			g_cfg.roots[k].chain = build_root_chain(g_cfg.roots[k].fs)
+			chain, in_git := build_root_chain(g_cfg.roots[k].fs)
+			g_cfg.roots[k].chain = chain
+			g_cfg.roots[k].in_git = in_git
 		}
 	}
 	return true
 }
 
+validate_roots :: proc() {
+	buf: [dynamic]u8
+	defer delete(buf)
+	for k in 0 ..< len(g_cfg.roots) {
+		clear(&buf)
+		append(&buf, ..bytes_of(g_cfg.roots[k].fs))
+		append(&buf, u8(0))
+		fd := sys_open(transmute(cstring)(rawptr(&buf[0])), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		if fd < 0 {
+			err_write("ofd: root path does not exist or is not a directory\n")
+			os.exit(1)
+		}
+		sys_close(fd)
+	}
+}
+
 main :: proc() {
 	raise_nofile()
 	if !parse_args() { os.exit(2) }
+	validate_roots()
 	n := resolve_threads()
 	if n <= 1 {
 		run_single()

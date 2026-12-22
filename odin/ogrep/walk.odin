@@ -17,6 +17,7 @@ foreign libsystem {
 	@(link_name = "__getdirentries64")
 	getdirentries64 :: proc(fd: c.int, buf: rawptr, nbytes: c.size_t, basep: ^i64) -> c.ssize_t ---
 	pthread_set_qos_class_self_np :: proc(qos_class: c.uint, relative_priority: c.int) -> c.int ---
+	getcwd :: proc(buf: rawptr, size: c.size_t) -> rawptr ---
 }
 
 VREG :: 1
@@ -216,6 +217,7 @@ Job :: struct {
 	ignore: ^Ignore, // Dir
 	batch:  ^Dir_Batch, // File_Batch
 	chunk:  int, // File_Batch
+	in_git: bool, // Dir: this dir or an ancestor is inside a git repository
 }
 
 File_Span :: struct {
@@ -483,9 +485,12 @@ walk_dir :: proc(w: ^Worker, job: Job) {
 
 			switch name {
 			case ".git": seen_git = true
-			case ".gitignore": seen_gitignore = true
-			case ".ignore": seen_ignore = true
-			case ".rgignore": seen_rgignore = true
+			case ".gitignore": seen_gitignore = kind == VREG
+			case ".ignore": seen_ignore = kind == VREG
+			case ".rgignore": seen_rgignore = kind == VREG
+			}
+			if name == ".git" && kind == VDIR && !cfg.hidden {
+				continue
 			}
 			if (kind == VREG || kind == VDIR) && (cfg.hidden || name[0] != '.') {
 				append(&w.entries, Entry{len(w.names), len(name), kind})
@@ -496,7 +501,8 @@ walk_dir :: proc(w: ^Worker, job: Job) {
 
 	slash := "" if strings.has_suffix(job.path, "/") else "/"
 	ignore := job.ignore
-	if !cfg.no_ignore && (seen_git || seen_gitignore || seen_ignore || seen_rgignore) {
+	in_git := job.in_git || seen_git
+	if !cfg.no_ignore && (seen_git || seen_ignore || seen_rgignore || (in_git && seen_gitignore)) {
 		node := new(Ignore)
 		node.parent = ignore
 		node.base = len(job.path) + len(slash)
@@ -504,7 +510,7 @@ walk_dir :: proc(w: ^Worker, job: Job) {
 		if seen_git {
 			ignore_add_file(w, node, job.path, ".git/info/exclude")
 		}
-		if seen_gitignore {
+		if in_git && seen_gitignore {
 			ignore_add_file(w, node, job.path, ".gitignore")
 		}
 		if seen_ignore {
@@ -534,7 +540,7 @@ walk_dir :: proc(w: ^Worker, job: Job) {
 			continue
 		}
 		if is_dir {
-			walk_add(w, {kind = .Dir, path = clone_nul(path), ignore = ignore})
+			walk_add(w, {kind = .Dir, path = clone_nul(path), ignore = ignore, in_git = in_git})
 		} else if cfg.list_files {
 			w.found = true
 			emit_path(w, path)
@@ -566,8 +572,84 @@ walk_thread :: proc(t: ^thread.Thread) {
 	walk_drain((^Worker)(t.data))
 }
 
+dir_has_dotgit :: proc(prefix: string) -> bool {
+	p: string
+	allocated := false
+	if prefix != "" {
+		p = strings.concatenate({prefix, "/.git"})
+		allocated = true
+	} else {
+		p = "/.git"
+	}
+	defer if allocated {
+		delete(p)
+	}
+	cpath := strings.clone_to_cstring(p)
+	defer delete(cpath)
+	fd := sys_open(cpath, 0)
+	if fd >= 0 {
+		sys_close(fd)
+		return true
+	}
+	return false
+}
+
+// True when path, or any ancestor of it, contains a `.git` entry.
+path_in_git :: proc(path: string) -> bool {
+	abs: string
+	owned := false
+	if strings.has_prefix(path, "/") {
+		abs = path
+	} else {
+		buf: [4096]u8
+		if getcwd(&buf[0], c.size_t(len(buf))) == nil {
+			abs = path
+		} else {
+			n := 0
+			for n < len(buf) && buf[n] != 0 {
+				n += 1
+			}
+			abs = strings.concatenate({string(buf[:n]), "/", path})
+			owned = true
+		}
+	}
+	defer if owned {
+		delete(abs)
+	}
+	if dir_has_dotgit("") {
+		return true
+	}
+	comps: [dynamic]string
+	defer delete(comps)
+	for part in strings.split(abs, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if len(comps) > 0 {
+				pop(&comps)
+			}
+			continue
+		}
+		append(&comps, part)
+	}
+	cur: string
+	defer delete(cur)
+	for c in comps {
+		next := strings.concatenate({cur, "/", c})
+		if cur != "" {
+			delete(cur)
+		}
+		cur = next
+		if dir_has_dotgit(cur) {
+			return true
+		}
+	}
+	return false
+}
+
 // Returns the process exit code.
-run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> int {
+run :: proc(cfg: ^Config, paths: []string) -> int {
 	// Batched directories stay open until their last chunk is searched.
 	limit: posix.rlimit
 	if posix.getrlimit(.NOFILE, &limit) == .OK {
@@ -582,11 +664,16 @@ run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> i
 	init_jobs: [dynamic]Job
 	failed := false
 	dirs := 0
+	has_stdin := false
 	for p in paths {
+		if p == "-" {
+			has_stdin = true
+			continue
+		}
 		cpath := strings.clone_to_cstring(p)
 		if fd := sys_open(cpath, O_DIRECTORY); fd >= 0 {
 			sys_close(fd)
-			append(&init_jobs, Job{kind = .Dir, path = clone_nul(p)})
+			append(&init_jobs, Job{kind = .Dir, path = clone_nul(p), in_git = path_in_git(p)})
 			dirs += 1
 		} else if file := sys_open(cpath, 0); file >= 0 {
 			sys_close(file)
@@ -596,7 +683,14 @@ run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> i
 			failed = true
 		}
 	}
-	cfg.with_filename = !force_no_name && (force_name || dirs > 0 || len(paths) > 1)
+	switch cfg.filename_mode {
+	case .Always:
+		cfg.with_filename = true
+	case .Never:
+		cfg.with_filename = false
+	case .Auto:
+		cfg.with_filename = dirs > 0 || len(paths) > 1
+	}
 	if dirs == 0 {
 		cfg.threads = 1
 	}
@@ -626,6 +720,9 @@ run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> i
 			// The view keeps the NUL terminator that search_file needs.
 			search_file(main_worker, clone_nul(p), false)
 		}
+	}
+	if has_stdin && !cfg.list_files {
+		search_stdin(main_worker)
 	}
 	flush_output(main_worker)
 

@@ -48,8 +48,8 @@ STAGE_LABEL = {
 }
 
 
-def odin_bin(stage: int) -> Path:
-    return ODIN_DIR / STAGE_TOOLS[stage][0]
+def odin_bin(stage: int, bin_dir: Path | None = None) -> Path:
+    return (bin_dir or ODIN_DIR) / STAGE_TOOLS[stage][0]
 
 
 def blood_bin(stage: int) -> str:
@@ -318,8 +318,8 @@ def stage1_parity_checks(odu: str, bdu: str, du: str) -> tuple[str, bytes | None
     return status, ref_no_tui["out"] if ref_no_tui["rc"] == 0 else None
 
 
-def run_stage1(runs: int, parity_only: bool) -> list[dict]:
-    odu, bdu, du = str(odin_bin(1)), blood_bin(1), base_bin(1)
+def run_stage1(runs: int, parity_only: bool, bin_dir: Path | None = None) -> list[dict]:
+    odu, bdu, du = str(odin_bin(1, bin_dir)), blood_bin(1), base_bin(1)
     print("\n=== Stage 1: odu vs bdu vs du (hw_asgard) ===")
     parity_base, ref_no_tui = stage1_parity_checks(odu, bdu, du)
     print(f"  [{'MATCH' if parity_base == 'MATCH' else 'DIFF'}] total_bytes/-sk parity check")
@@ -328,9 +328,19 @@ def run_stage1(runs: int, parity_only: bool) -> list[dict]:
 
     results: list[dict] = []
 
-    # --json parity/bench
+    # --json parity/bench: verify this run's own JSON total_bytes matches bdu and du
     def parity_json(ro, rb, rba):
-        return parity_base
+        parts: list[str] = []
+        if parity_base != "MATCH":
+            parts.append(parity_base)
+        if ro["rc"] != 0:
+            parts.append(f"odu --json rc={ro['rc']}")
+        tot_o = parse_json_total(ro["out"]) if ro["rc"] == 0 else None
+        tot_b = parse_json_total(rb["out"]) if rb["rc"] == 0 else None
+        tot_d = parse_du_total(rba["out"]) if rba["rc"] == 0 else None
+        if tot_o is None or tot_b is None or tot_d is None or not (tot_o == tot_b == tot_d):
+            parts.append(f"--json total_bytes odu={tot_o} bdu={tot_b} du={tot_d}")
+        return "MATCH" if not parts else "DIFF " + "; ".join(parts)
 
     r = run_case(
         1, "--json total_bytes",
@@ -341,12 +351,27 @@ def run_stage1(runs: int, parity_only: bool) -> list[dict]:
     results.append(r)
     print_result(r)
 
-    # --no-tui timing, parity via total_bytes + -sk check
+    # --no-tui timing: verify this run's own rc and byte total against du -sk
+    def parity_notui(ro, rb, rba):
+        parts: list[str] = []
+        if parity_base != "MATCH":
+            parts.append(parity_base)
+        if ro["rc"] != 0:
+            parts.append(f"odu --no-tui rc={ro['rc']}")
+        tot_d = parse_du_total(rba["out"]) if rba["rc"] == 0 else None
+        try:
+            tot_o = int(ro["out"].decode("utf-8", errors="replace").split()[0])
+        except Exception:
+            tot_o = None
+        if tot_o is None or tot_d is None or tot_o != tot_d:
+            parts.append(f"--no-tui bytes odu={tot_o} du={tot_d}")
+        return "MATCH" if not parts else "DIFF " + "; ".join(parts)
+
     r = run_case(
         1, "--no-tui",
         [odu, "--no-tui", "."], [bdu, "--no-tui", "."], [du, "-sk", "."],
         cwd=CORPUS, sort_lines=False, runs=runs, parity_only=parity_only,
-        parity_func=lambda ro, rb, rba: parity_base,
+        parity_func=parity_notui,
     )
     results.append(r)
     print_result(r)
@@ -377,8 +402,8 @@ def run_stage1(runs: int, parity_only: bool) -> list[dict]:
 
 # ---------------------------------------------------------------- Stage 2
 
-def run_stage2(ndjson: Path, runs: int, parity_only: bool) -> list[dict]:
-    ojq, bjq, jq = str(odin_bin(2)), blood_bin(2), base_bin(2)
+def run_stage2(ndjson: Path, runs: int, parity_only: bool, bin_dir: Path | None = None) -> list[dict]:
+    ojq, bjq, jq = str(odin_bin(2, bin_dir)), blood_bin(2), base_bin(2)
     print("\n=== Stage 2: ojq vs bjq vs jq (150k NDJSON) ===")
     cases = [
         ("select+obj", ["-c", "select(.status >= 400) | {id: .user.id, path, ms}"]),
@@ -402,8 +427,8 @@ def run_stage2(ndjson: Path, runs: int, parity_only: bool) -> list[dict]:
 
 # ---------------------------------------------------------------- Stage 3
 
-def run_stage3(csv_path: Path, runs: int, parity_only: bool) -> list[dict]:
-    oawk, bawk, awk = str(odin_bin(3)), blood_bin(3), base_bin(3)
+def run_stage3(csv_path: Path, runs: int, parity_only: bool, bin_dir: Path | None = None) -> list[dict]:
+    oawk, bawk, awk = str(odin_bin(3, bin_dir)), blood_bin(3), base_bin(3)
     print("\n=== Stage 3: oawk vs bawk vs awk (300k CSV) ===")
     cases = [
         ("sum col3", ["-F,", "{ s += $3 } END { print s }"], False),
@@ -427,8 +452,8 @@ def run_stage3(csv_path: Path, runs: int, parity_only: bool) -> list[dict]:
 
 # ---------------------------------------------------------------- Stage 4
 
-def run_stage4(runs: int, parity_only: bool) -> list[dict]:
-    ofd, bfd, fd = str(odin_bin(4)), blood_bin(4), base_bin(4)
+def run_stage4(runs: int, parity_only: bool, bin_dir: Path | None = None) -> list[dict]:
+    ofd, bfd, fd = str(odin_bin(4, bin_dir)), blood_bin(4), base_bin(4)
     print("\n=== Stage 4: ofd vs bfd vs fd (hw_asgard) ===")
     cases = [
         ("default", [""]),
@@ -453,8 +478,8 @@ def run_stage4(runs: int, parity_only: bool) -> list[dict]:
 
 # ---------------------------------------------------------------- Stage 5
 
-def run_stage5(gz_path: Path, runs: int, parity_only: bool) -> list[dict]:
-    ogrep, bgrep, rg = str(odin_bin(5)), blood_bin(5), base_bin(5)
+def run_stage5(gz_path: Path, runs: int, parity_only: bool, bin_dir: Path | None = None) -> list[dict]:
+    ogrep, bgrep, rg = str(odin_bin(5, bin_dir)), blood_bin(5), base_bin(5)
     print("\n=== Stage 5: ogrep vs bgrep vs rg (hw_asgard + large.log.gz) ===")
     # (name, args, sort_lines)
     cases = [
@@ -493,7 +518,7 @@ def hyperfine_measure(cmd: list[str], cwd: Path | None):
     with tempfile.TemporaryDirectory() as td:
         jf = Path(td) / "hf.json"
         p = subprocess.run(
-            ["hyperfine", "--warmup", "2", "--runs", "10", "--export-json", str(jf), shlex.join(cmd)],
+            ["hyperfine", "--warmup", "3", "--runs", "10", "--export-json", str(jf), shlex.join(cmd)],
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -637,9 +662,11 @@ def main():
     ap.add_argument("--runs", type=int, default=5, help="Median timing runs per command via /usr/bin/time -l (default 5)")
     ap.add_argument("--hyperfine", action="store_true", help="Also run hyperfine --warmup 3 --runs 10")
     ap.add_argument("--parity-only", action="store_true", help="Verify parity only; exit non-zero on any DIFF")
-    ap.add_argument("--out", default="odin_results.md", help="Markdown output path (default odin_results.md)")
+    ap.add_argument("--out", default=None, help="Markdown output path (default odin_results.md unless --parity-only)")
+    ap.add_argument("--bin-dir", type=Path, default=None, help="Directory containing Odin binaries (default: ./bin)")
     args = ap.parse_args()
 
+    bin_dir = args.bin_dir.resolve() if args.bin_dir is not None else ODIN_DIR
     stages, explicit = parse_stages(args.stage)
     need_gz = 5 in stages
     ndjson, csv_path, gz_path = ensure_testdata(need_gz=need_gz)
@@ -652,7 +679,7 @@ def main():
     results: list[dict] = []
     exit_code = 0
     for stage in stages:
-        ob = odin_bin(stage)
+        ob = odin_bin(stage, bin_dir)
         if not ob.exists():
             msg = f"missing Odin binary: {ob}"
             if stage in explicit:
@@ -667,28 +694,29 @@ def main():
             print(f"WARNING: Stage {stage} baseline binary missing: {base_bin(stage)}")
 
         if stage == 1:
-            results += run_stage1(args.runs, args.parity_only)
+            results += run_stage1(args.runs, args.parity_only, bin_dir)
         elif stage == 2:
-            results += run_stage2(ndjson, args.runs, args.parity_only)
+            results += run_stage2(ndjson, args.runs, args.parity_only, bin_dir)
         elif stage == 3:
-            results += run_stage3(csv_path, args.runs, args.parity_only)
+            results += run_stage3(csv_path, args.runs, args.parity_only, bin_dir)
         elif stage == 4:
-            results += run_stage4(args.runs, args.parity_only)
+            results += run_stage4(args.runs, args.parity_only, bin_dir)
         elif stage == 5:
-            results += run_stage5(gz_path, args.runs, args.parity_only)
+            results += run_stage5(gz_path, args.runs, args.parity_only, bin_dir)
 
     if args.hyperfine and not args.parity_only:
         run_hyperfine(results)
 
-    out_path = Path(args.out)
-    if not out_path.is_absolute():
-        out_path = ROOT / out_path
-    write_markdown(out_path, results)
-    print(f"\nSaved {out_path}")
+    if args.out is not None or not args.parity_only:
+        out_path = Path(args.out if args.out is not None else "odin_results.md")
+        if not out_path.is_absolute():
+            out_path = ROOT / out_path
+        write_markdown(out_path, results)
+        print(f"\nSaved {out_path}")
 
     any_diff = any(r["parity"] != "MATCH" for r in results)
-    if args.parity_only and any_diff:
-        print("Parity-only mode: DIFF detected, exiting non-zero.")
+    if any_diff:
+        print("Parity DIFF detected, exiting non-zero.")
         sys.exit(1)
     if exit_code:
         sys.exit(exit_code)

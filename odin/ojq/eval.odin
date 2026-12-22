@@ -9,14 +9,15 @@ import "core:strings"
 
 Op :: enum {
 	Path, Literal, Pipe, Length, Select, Group_By, Map, Object, Array,
-	Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, And, Or, Update,
+	Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, And, Or, Update, Neg, Not,
 }
 
 Step :: struct {
-	is_index: bool,
-	index:    int,
-	name:     string,
-	key:      string, // quoted name
+	is_index:   bool,
+	is_iterate: bool,
+	index:      int,
+	name:       string,
+	key:        string, // quoted name
 }
 
 Node :: struct {
@@ -26,6 +27,18 @@ Node :: struct {
 	lit:   Value, // scalar Literal
 	keys:  [dynamic]string, // Object, quoted
 	list:  [dynamic]^Node, // Object values or Array elements
+}
+
+// Recoverable per-record runtime error: evaluators set this instead of
+// exiting, and the streaming caller reports it and continues.
+g_eval_err: string
+g_eval_failed: bool
+
+eval_error :: proc(parts: ..string) {
+	if !g_eval_failed {
+		g_eval_failed = true
+		g_eval_err = strings.concatenate(parts, context.temp_allocator)
+	}
 }
 
 // === Section: Filter parser (p_) ===
@@ -180,6 +193,11 @@ p_path :: proc(p: ^Parser) -> ^Node {
 		} else if p.pos < len(p.src) && p.src[p.pos] == '[' {
 			p.pos += 1
 			p_ws(p)
+			if p.pos < len(p.src) && p.src[p.pos] == ']' {
+				append(&n.steps, Step{is_iterate = true})
+				p.pos += 1
+				continue
+			}
 			if p.pos < len(p.src) && p.src[p.pos] == '"' {
 				append(&n.steps, name_step(p_string(p)))
 			} else {
@@ -229,6 +247,9 @@ p_primary :: proc(p: ^Parser) -> ^Node {
 		n := new_node(.Literal)
 		n.lit = Value{kind = .String, raw = p_string(p)}
 		return n
+	case c == '-' && !(p.pos + 1 < len(p.src) && p.src[p.pos + 1] >= '0' && p.src[p.pos + 1] <= '9'):
+		p.pos += 1
+		return new_node(.Neg, p_primary(p))
 	case c == '-' || (c >= '0' && c <= '9'):
 		canonical := true
 		end, ok := skip_number(transmute([]u8)p.src, p.pos, &canonical)
@@ -269,6 +290,8 @@ p_primary :: proc(p: ^Parser) -> ^Node {
 		return new_node(.Literal)
 	case "length":
 		return new_node(.Length)
+	case "not":
+		return new_node(.Not)
 	case "select":
 		return p_call(p, .Select)
 	case "group_by":
@@ -352,7 +375,8 @@ get_step :: proc(v: Value, s: Step) -> Value {
 		}
 		return {}
 	}
-	fail("Cannot index ", kind_name(v.kind), s.is_index ? " with number" : " with string")
+	eval_error("Cannot index ", kind_name(v.kind), s.is_index ? " with number" : " with string")
+	return {}
 }
 
 truthy :: proc(v: Value) -> bool {
@@ -414,7 +438,8 @@ arithmetic :: proc(op: Op, a, b: Value) -> Value {
 		case .Mul: return number(a.num * b.num)
 		case .Div:
 			if b.num == 0 {
-				fail("number cannot be divided by zero")
+				eval_error("number cannot be divided by zero")
+				return {}
 			}
 			return number(a.num / b.num)
 		}
@@ -454,7 +479,8 @@ arithmetic :: proc(op: Op, a, b: Value) -> Value {
 			}
 		}
 	}
-	fail(kind_name(a.kind), " and ", kind_name(b.kind), " cannot be combined")
+	eval_error(kind_name(a.kind), " and ", kind_name(b.kind), " cannot be combined")
+	return {}
 }
 
 update :: proc(v: Value, steps: []Step, rhs: ^Node) -> Value {
@@ -482,7 +508,8 @@ update :: proc(v: Value, steps: []Step, rhs: ^Node) -> Value {
 		}
 		i := s.index < 0 ? s.index + len(scratch_vals) - base : s.index
 		if i < 0 {
-			fail("Out of bounds negative array index")
+			eval_error("Out of bounds negative array index")
+			return {}
 		}
 		if i >= len(scratch_vals) - base {
 			if remove {
@@ -524,7 +551,8 @@ Keyed :: struct {
 
 group_by :: proc(f: ^Node, v: Value) -> Value {
 	if v.kind != .Array {
-		fail("Cannot iterate over ", kind_name(v.kind))
+		eval_error("Cannot iterate over ", kind_name(v.kind))
+		return {}
 	}
 	list := make([]Keyed, int(v.len), context.temp_allocator)
 	for i in 0 ..< int(v.len) {
@@ -557,9 +585,31 @@ eval :: proc(n: ^Node, input: Value) -> (out: Value, ok: bool) {
 	case .Path:
 		v := input
 		for s in n.steps {
-			v = get_step(v, s)
+			if s.is_iterate {
+				if v.kind == .Array && v.len > 0 {
+					v = items(v)[0]
+				} else if v.kind == .Object && v.len > 0 {
+					v = fields(v)[0].val
+				} else if v.kind == .Array || v.kind == .Object {
+					return {}, false
+				} else {
+					eval_error("Cannot iterate over ", kind_name(v.kind))
+					return {}, false
+				}
+			} else {
+				v = get_step(v, s)
+			}
 		}
 		return v, true
+	case .Neg:
+		v := eval(n.a, input) or_return
+		if v.kind == .Number {
+			return number(v.num == 0 ? 0 : -v.num), true
+		}
+		eval_error(kind_name(v.kind), " cannot be negated")
+		return {}, false
+	case .Not:
+		return boolean(!truthy(input)), true
 	case .Literal:
 		return n.lit, true
 	case .Pipe:
@@ -575,7 +625,8 @@ eval :: proc(n: ^Node, input: Value) -> (out: Value, ok: bool) {
 		case .Array, .Object:
 			return number(f64(input.len)), true
 		}
-		fail("boolean has no length")
+		eval_error("boolean has no length")
+		return {}, false
 	case .Select:
 		c := eval(n.a, input) or_return
 		return input, truthy(c)
@@ -583,7 +634,8 @@ eval :: proc(n: ^Node, input: Value) -> (out: Value, ok: bool) {
 		return group_by(n.a, input), true
 	case .Map:
 		if input.kind != .Array && input.kind != .Object {
-			fail("Cannot iterate over ", kind_name(input.kind))
+			eval_error("Cannot iterate over ", kind_name(input.kind))
+			return {}, false
 		}
 		base := len(scratch_vals)
 		defer resize(&scratch_vals, base)
@@ -648,4 +700,78 @@ eval :: proc(n: ^Node, input: Value) -> (out: Value, ok: bool) {
 		return arithmetic(n.op, a, b), true
 	}
 	return {}, false
+}
+
+// Multi-output evaluation: appends every output of n on input to out.
+// Expands .[] path steps, pipes, and map/array collection; all other
+// operators delegate to the single-output evaluator.
+eval_all :: proc(n: ^Node, input: Value, out: ^[dynamic]Value) {
+	#partial switch n.op {
+	case .Pipe:
+		tmp: [dynamic]Value
+		eval_all(n.a, input, &tmp)
+		for v in tmp {
+			eval_all(n.b, v, out)
+		}
+		delete(tmp)
+	case .Path:
+		cur: [dynamic]Value
+		append(&cur, input)
+		for s in n.steps {
+			next: [dynamic]Value
+			for v in cur {
+				if s.is_iterate {
+					if v.kind == .Array {
+						append(&next, ..items(v))
+					} else if v.kind == .Object {
+						for m in fields(v) {
+							append(&next, m.val)
+						}
+					} else {
+						eval_error("Cannot iterate over ", kind_name(v.kind))
+						delete(next)
+						delete(cur)
+						return
+					}
+				} else {
+					append(&next, get_step(v, s))
+				}
+			}
+			delete(cur)
+			cur = next
+		}
+		append(out, ..cur[:])
+		delete(cur)
+	case .Map:
+		if input.kind != .Array && input.kind != .Object {
+			eval_error("Cannot iterate over ", kind_name(input.kind))
+			return
+		}
+		base := len(scratch_vals)
+		for i in 0 ..< int(input.len) {
+			e := input.kind == .Array ? vals[int(input.off) + i] : mems[int(input.off) + i].val
+			tmp: [dynamic]Value
+			eval_all(n.a, e, &tmp)
+			append(&scratch_vals, ..tmp[:])
+			delete(tmp)
+		}
+		arr := make_array(scratch_vals[base:])
+		resize(&scratch_vals, base)
+		append(out, arr)
+	case .Array:
+		base := len(scratch_vals)
+		for c in n.list {
+			tmp: [dynamic]Value
+			eval_all(c, input, &tmp)
+			append(&scratch_vals, ..tmp[:])
+			delete(tmp)
+		}
+		arr := make_array(scratch_vals[base:])
+		resize(&scratch_vals, base)
+		append(out, arr)
+	case:
+		if v, ok := eval(n, input); ok {
+			append(out, v)
+		}
+	}
 }

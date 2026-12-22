@@ -1,6 +1,7 @@
 references/
 testdata/
 bin/
+.test-bins/
 hello/hello
 lang_probe/lang_probe
 http_demo/bench_client
