@@ -24,8 +24,17 @@ VDIR :: 2
 
 // === Section: Ignore rules (ignore_) ===
 
+Rule_Kind :: enum u8 {
+	Glob,
+	Exact,
+	Suffix,
+	Prefix,
+}
+
 Rule :: struct {
 	glob:                        string,
+	kind:                        Rule_Kind,
+	lit:                         string,
 	negated, dir_only, anchored: bool,
 }
 
@@ -106,6 +115,16 @@ ignore_glob :: proc(p, s: string) -> bool {
 	return len(s) == 0
 }
 
+ignore_has_meta :: proc(s: string) -> bool {
+	for i in 0 ..< len(s) {
+		switch s[i] {
+		case '*', '?', '[', '\\':
+			return true
+		}
+	}
+	return false
+}
+
 ignore_add_file :: proc(w: ^Worker, node: ^Ignore, dir, name: string) {
 	path := strings.concatenate({dir, "" if strings.has_suffix(dir, "/") else "/", name})
 	defer delete(path)
@@ -138,6 +157,19 @@ ignore_add_file :: proc(w: ^Worker, node: ^Ignore, dir, name: string) {
 		}
 		r.anchored = strings.index_byte(s, '/') >= 0
 		r.glob = strings.trim_prefix(s, "/")
+		g := r.glob
+		if !ignore_has_meta(g) {
+			r.kind = .Exact
+			r.lit = g
+		} else if len(g) > 0 && g[0] == '*' && !ignore_has_meta(g[1:]) && strings.index_byte(g[1:], '/') < 0 {
+			r.kind = .Suffix
+			r.lit = g[1:]
+		} else if len(g) > 0 && g[len(g) - 1] == '*' && !ignore_has_meta(g[:len(g) - 1]) {
+			r.kind = .Prefix
+			r.lit = g[:len(g) - 1]
+		} else {
+			r.kind = .Glob
+		}
 		append(&node.rules, r)
 	}
 }
@@ -149,7 +181,19 @@ ignore_match :: proc(node: ^Ignore, path, name: string, is_dir: bool) -> bool {
 			if r.dir_only && !is_dir {
 				continue
 			}
-			if ignore_glob(r.glob, path[n.base:] if r.anchored else name) {
+			target := path[n.base:] if r.anchored else name
+			matched := false
+			switch r.kind {
+			case .Exact:
+				matched = target == r.lit
+			case .Suffix:
+				matched = len(target) >= len(r.lit) && target[len(target) - len(r.lit):] == r.lit
+			case .Prefix:
+				matched = len(target) >= len(r.lit) && target[:len(r.lit)] == r.lit && strings.index_byte(target[len(r.lit):], '/') < 0
+			case .Glob:
+				matched = ignore_glob(r.glob, target)
+			}
+			if matched {
 				return !r.negated
 			}
 		}
@@ -224,6 +268,20 @@ walk_add :: proc(w: ^Worker, job: Job) {
 }
 
 walk_drain :: proc(w: ^Worker) {
+	if w.cfg.threads == 1 {
+		for len(w.stack) > 0 {
+			job := pop(&w.stack)
+			switch job.kind {
+			case .Dir:
+				walk_dir(w, job)
+				delete(job.path)
+			case .File_Batch:
+				walk_batch(w, job.batch, job.chunk)
+			}
+		}
+		flush_output(w)
+		return
+	}
 	if w.cfg.threads > 1 {
 		// QOS_CLASS_USER_INITIATED: keep workers on performance cores.
 		pthread_set_qos_class_self_np(0x19, 0)
@@ -521,13 +579,14 @@ run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> i
 	}
 
 	files: [dynamic]string
+	init_jobs: [dynamic]Job
 	failed := false
 	dirs := 0
 	for p in paths {
 		cpath := strings.clone_to_cstring(p)
 		if fd := sys_open(cpath, O_DIRECTORY); fd >= 0 {
 			sys_close(fd)
-			walk_push({kind = .Dir, path = clone_nul(p)})
+			append(&init_jobs, Job{kind = .Dir, path = clone_nul(p)})
 			dirs += 1
 		} else if file := sys_open(cpath, 0); file >= 0 {
 			sys_close(file)
@@ -551,6 +610,14 @@ run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> i
 	}
 
 	main_worker := &workers[0]
+	for job in init_jobs {
+		if cfg.threads == 1 {
+			append(&main_worker.stack, job)
+		} else {
+			walk_push(job)
+		}
+	}
+	delete(init_jobs)
 	for p in files {
 		if cfg.list_files {
 			main_worker.found = true

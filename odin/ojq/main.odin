@@ -8,8 +8,19 @@ import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:simd"
+import "core:c"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
+import "core:thread"
+
+foreign import libsystem "system:c"
+
+@(default_calling_convention = "c")
+foreign libsystem {
+	@(link_name = "pthread_set_qos_class_self_np")
+	pthread_set_qos_class_self_np :: proc(qos_class: c.uint, relative_priority: c.int) -> c.int ---
+}
 
 // Consumed mmap pages are unmapped in steps of this size (a multiple of the page size).
 RELEASE_STEP :: 256 * 1024
@@ -417,10 +428,10 @@ fast_skip_str :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 	for j < len(d) {
 		if j + 16 <= len(d) {
 			v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(d[j:])))
-			hits := simd.bit_or(
-				simd.bit_or(simd.lanes_eq(v, v_q), simd.lanes_eq(v, v_s)),
-				simd.lanes_eq(v, v_d),
-			)
+			hits := simd.bit_or(simd.lanes_eq(v, v_q), simd.lanes_eq(v, v_s))
+			if strict {
+				hits = simd.bit_or(hits, simd.lanes_eq(v, v_d))
+			}
 			lo, hi := hit_masks(hits)
 			if lo != 0 {
 				j += int(intrinsics.count_trailing_zeros(lo) >> 3)
@@ -439,6 +450,90 @@ fast_skip_str :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 			return -1
 		}
 		j += c == '\\' ? 2 : 1
+	}
+	return -1
+}
+
+// Flat brace/quote scan of the object at pos, or -1 when it contains a
+// backslash, a control byte, or unbalanced braces/brackets/quotes.
+fast_skip_obj_flat :: proc(d: []u8, pos: int) -> int #no_bounds_check {
+	p := raw_data(d)
+	if pos >= len(d) || p[pos] != '{' {
+		return -1
+	}
+	depth := 0
+	in_str := false
+	v_q: #simd[16]u8 = '"'
+	v_s: #simd[16]u8 = '\\'
+	v_lb: #simd[16]u8 = '{'
+	v_rb: #simd[16]u8 = '}'
+	v_lk: #simd[16]u8 = '['
+	v_rk: #simd[16]u8 = ']'
+	v_top: #simd[16]u8 = 0xe0
+	v_zero: #simd[16]u8 = 0
+	j := pos
+	for j + 16 <= len(d) {
+		v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(d[j:])))
+		hits := simd.bit_or(
+			simd.bit_or(simd.lanes_eq(v, v_q), simd.lanes_eq(v, v_s)),
+			simd.bit_or(
+				simd.bit_or(simd.lanes_eq(v, v_lb), simd.lanes_eq(v, v_rb)),
+				simd.bit_or(simd.bit_or(simd.lanes_eq(v, v_lk), simd.lanes_eq(v, v_rk)), simd.lanes_eq(simd.bit_and(v, v_top), v_zero)),
+			),
+		)
+		if simd.reduce_or(hits) == 0 {
+			j += 16
+			continue
+		}
+		lo, hi := hit_masks(hits)
+		for half in 0 ..< 2 {
+			m := half == 0 ? lo : hi
+			for m != 0 {
+				pp := j + half * 8 + int(intrinsics.count_trailing_zeros(m) >> 3)
+				m &= m - 1
+				c := p[pp]
+				if c == '\\' || c < 0x20 {
+					return -1
+				}
+				if c == '"' {
+					in_str = !in_str
+				} else if !in_str {
+					if c == '{' || c == '[' {
+						depth += 1
+					} else {
+						depth -= 1
+						if depth == 0 {
+							return pp + 1
+						}
+						if depth < 0 {
+							return -1
+						}
+					}
+				}
+			}
+		}
+		j += 16
+	}
+	for ; j < len(d); j += 1 {
+		c := p[j]
+		if c == '\\' || c < 0x20 {
+			return -1
+		}
+		if c == '"' {
+			in_str = !in_str
+		} else if !in_str {
+			if c == '{' || c == '[' {
+				depth += 1
+			} else if c == '}' || c == ']' {
+				depth -= 1
+				if depth == 0 {
+					return j + 1
+				}
+				if depth < 0 {
+					return -1
+				}
+			}
+		}
 	}
 	return -1
 }
@@ -1099,7 +1194,479 @@ count_rest_whole :: proc(s: ^Stream, head: []u8, count: ^int) {
 	}
 }
 
+// === Section: Parallel pread helpers (par_) ===
+
+QOS_CLASS_USER_INITIATED :: c.uint(0x19)
+
+can_parallel_stream :: proc(s: ^Stream) -> (size: i64, ok: bool) {
+	if s.whole || int(s.fd) < 0 {
+		return 0, false
+	}
+	st: posix.stat_t
+	if posix.fstat(s.fd, &st) != .OK || !posix.S_ISREG(st.st_mode) {
+		return 0, false
+	}
+	size = i64(st.st_size)
+	return size, size >= 1 << 20
+}
+
+align_after_newline :: proc(fd: posix.FD, from: i64, limit: i64) -> i64 {
+	buf: [8192]u8
+	pos := from
+	for pos < limit {
+		want := min(i64(len(buf)), limit - pos)
+		n := posix.pread(fd, raw_data(buf[:]), uint(want), posix.off_t(pos))
+		if n <= 0 {
+			return limit
+		}
+		if nl := find_byte_simd(buf[:int(n)], '\n'); nl >= 0 {
+			return pos + i64(nl) + 1
+		}
+		pos += i64(n)
+	}
+	return limit
+}
+
+split_ranges_in :: proc(fd: posix.FD, lo: i64, hi: i64, n: int, starts: []i64, ends: []i64) -> int {
+	count := 0
+	prev := lo
+	starts[count] = lo
+	count += 1
+	len_span := hi - lo
+	for t in 1 ..< n {
+		guess := lo + (len_span * i64(t)) / i64(n)
+		if guess <= prev || guess >= hi {
+			break
+		}
+		st := align_after_newline(fd, guess, hi)
+		if st <= prev || st >= hi {
+			break
+		}
+		ends[count - 1] = st
+		starts[count] = st
+		count += 1
+		prev = st
+	}
+	ends[count - 1] = hi
+	return count
+}
+
+split_ndjson_ranges :: proc(fd: c.int, size: i64, n: int, starts: []i64, ends: []i64) -> int {
+	return split_ranges_in(posix.FD(fd), 0, size, n, starts, ends)
+}
+
+Select_Scratch :: struct {
+	found: [32]string,
+	top:   [32]string,
+	have:  [32]bool,
+	def:   [32]bool,
+}
+
+Batch_Shared :: struct {
+	mutex:      sync.Mutex,
+	cond:       sync.Cond,
+	generation: u64,
+	done_count: int,
+	shutdown:   bool,
+}
+
+MODE_COUNT :: 0
+MODE_GROUP :: 1
+MODE_SELECT :: 2
+MODE_UPDATE :: 3
+
+Par_Worker :: struct {
+	idx:     int,
+	fd:      posix.FD,
+	shared:  ^Batch_Shared,
+	start:   i64,
+	end:     i64,
+	bailed:  bool,
+	mode:    int,
+	sp:      ^Select_Plan,
+	root:    ^Node,
+	mul2:    bool,
+	names:   []string,
+	spans1:  [1]string,
+	counts:  [1024]i64,
+	zero_raw: string,
+	count:   int,
+	buf:     [STREAM_CHUNK]u8,
+	line:    [dynamic]u8,
+	out:     [dynamic]u8,
+	sel:     Select_Scratch,
+	seen_gen: u64,
+}
+
+trim_line :: proc(d: []u8) -> []u8 {
+	lo := skip_ws(d, 0)
+	hi := len(d)
+	for hi > lo && (d[hi - 1] == ' ' || d[hi - 1] == '\r' || d[hi - 1] == '\t') {
+		hi -= 1
+	}
+	return d[lo:hi]
+}
+
+// Returns false when the line needs the general/validating fallback.
+par_process_line :: proc(w: ^Par_Worker, raw: []u8) -> bool {
+	d := trim_line(raw)
+	if len(d) == 0 {
+		return true
+	}
+	switch w.mode {
+	case MODE_GROUP:
+		if !fast_fields(d, w.names, w.spans1[:], false) {
+			return false
+		}
+		span := w.spans1[0]
+		bk, bok := span_bucket(span)
+		if !bok {
+			return false
+		}
+		if bk == 0 && w.counts[0] == 0 && span == "-0" {
+			w.zero_raw = "-0"
+		}
+		w.counts[bk] += 1
+		return true
+	case MODE_SELECT:
+		return select_try(d, w.sp, &w.sel, &w.out)
+	case MODE_UPDATE:
+		if d[0] != '{' || len(d) < 2 || d[len(d) - 1] != '}' {
+			return false
+		}
+		nm := [1]string{w.root.a.steps[0].name}
+		found: [1]string
+		if !fast_fields(d, nm[:], found[:], true) {
+			return false
+		}
+		span := found[0]
+		if span == "" || !(span[0] == '-' || (span[0] >= '0' && span[0] <= '9')) {
+			return false
+		}
+		rec := string(d)
+		at := int(uintptr(raw_data(span)) - uintptr(raw_data(rec)))
+		tail := rec[at + len(span):]
+		if w.mul2 {
+			mbuf: [64]u8
+			if fs_mul, ok_mul := fast_mul2_decimal(span, mbuf[:]); ok_mul {
+				pre := transmute([]u8)rec[:at]
+				mid := transmute([]u8)fs_mul
+				post := transmute([]u8)tail
+				append(&w.out, ..pre)
+				append(&w.out, ..mid)
+				append(&w.out, ..post)
+				append(&w.out, '\n')
+				return true
+			}
+		}
+		old_v, okp := parse_small_int(span)
+		if !okp {
+			old_v, okp = parse_decimal(span)
+		}
+		if !okp {
+			return false
+		}
+		res, ok2 := eval_num_expr(w.root.b, old_v)
+		if !ok2 {
+			return false
+		}
+		nbuf: [64]u8
+		fs := fmt_number(res, nbuf[:])
+		pre := transmute([]u8)rec[:at]
+		mid := transmute([]u8)fs
+		post := transmute([]u8)tail
+		append(&w.out, ..pre)
+		append(&w.out, ..mid)
+		append(&w.out, ..post)
+		append(&w.out, '\n')
+		return true
+	}
+	return false
+}
+
+par_process_range :: proc(w: ^Par_Worker) {
+	offset := w.start
+	for offset < w.end {
+		want := min(i64(STREAM_CHUNK), w.end - offset)
+		n := posix.pread(w.fd, raw_data(w.buf[:]), uint(want), posix.off_t(offset))
+		if n <= 0 {
+			w.bailed = true
+			return
+		}
+		chunk := w.buf[:int(n)]
+		seg := 0
+		for seg < len(chunk) {
+			nl := find_byte_simd(chunk[seg:], '\n')
+			if nl < 0 {
+				append(&w.line, ..chunk[seg:])
+				seg = len(chunk)
+				break
+			}
+			if len(w.line) == 0 {
+				if !par_process_line(w, chunk[seg:seg + nl]) {
+					w.bailed = true
+					return
+				}
+			} else {
+				append(&w.line, ..chunk[seg:seg + nl])
+				if !par_process_line(w, w.line[:]) {
+					w.bailed = true
+					return
+				}
+				clear(&w.line)
+			}
+			seg += nl + 1
+		}
+		offset += i64(n)
+	}
+	if len(w.line) > 0 {
+		if !par_process_line(w, w.line[:]) {
+			w.bailed = true
+		}
+		clear(&w.line)
+	}
+}
+
+count_process_range :: proc(w: ^Par_Worker) {
+	cnt := 0
+	carry := 0
+	offset := w.start
+	for offset < w.end {
+		want := min(i64(STREAM_CHUNK - carry), w.end - offset)
+		n := posix.pread(w.fd, raw_data(w.buf[carry:]), uint(want), posix.off_t(offset))
+		if n <= 0 {
+			w.bailed = true
+			return
+		}
+		offset += i64(n)
+		total := carry + int(n)
+		final := offset >= w.end
+		last := 0
+		bail := count_scan_chunk(w.buf[:total], final, &cnt, &last)
+		if bail >= 0 || total - last >= STREAM_CHUNK {
+			w.bailed = true
+			return
+		}
+		carry = total - last
+		if carry > 0 {
+			copy(w.buf[:carry], w.buf[last:total])
+		}
+	}
+	w.count = cnt
+}
+
+par_thread :: proc(data: rawptr) {
+	w := cast(^Par_Worker)data
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
+	sh := w.shared
+	for {
+		sync.mutex_lock(&sh.mutex)
+		for !sh.shutdown && sh.generation == w.seen_gen {
+			sync.cond_wait(&sh.cond, &sh.mutex)
+		}
+		if sh.shutdown {
+			sync.mutex_unlock(&sh.mutex)
+			return
+		}
+		w.seen_gen = sh.generation
+		sync.mutex_unlock(&sh.mutex)
+		par_process_range(w)
+		sync.mutex_lock(&sh.mutex)
+		sh.done_count += 1
+		sync.cond_broadcast(&sh.cond)
+		sync.mutex_unlock(&sh.mutex)
+	}
+}
+
+count_thread :: proc(data: rawptr) {
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
+	count_process_range(cast(^Par_Worker)data)
+}
+
+group_thread :: proc(data: rawptr) {
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
+	par_process_range(cast(^Par_Worker)data)
+}
+
+// One-shot 4-way count over [0, size). ok=false means fall back to 1T.
+par_count_all :: proc(fd: posix.FD, size: i64) -> (total: int, ok: bool) {
+	starts: [4]i64
+	ends: [4]i64
+	k := split_ndjson_ranges(c.int(fd), size, 4, starts[:], ends[:])
+	if k == 0 {
+		return 0, false
+	}
+	workers := make([]Par_Worker, 4)
+	defer delete(workers)
+	for i in 0 ..< k {
+		workers[i].idx = i
+		workers[i].fd = fd
+		workers[i].mode = MODE_COUNT
+		workers[i].start = starts[i]
+		workers[i].end = ends[i]
+	}
+	threads: [3]^thread.Thread
+	nspawn := 0
+	for i in 1 ..< k {
+		threads[nspawn] = thread.create_and_start_with_data(rawptr(&workers[i]), count_thread)
+		nspawn += 1
+	}
+	count_process_range(&workers[0])
+	for i in 0 ..< nspawn {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+	}
+	for i in 0 ..< k {
+		if workers[i].bailed {
+			return 0, false
+		}
+	}
+	for i in 0 ..< k {
+		total += workers[i].count
+	}
+	return total, true
+}
+
+// One-shot 4-way group count. Merges into out_counts/out_zero on success.
+par_group_all :: proc(fd: posix.FD, size: i64, names: []string, out_counts: ^[1024]i64, out_zero: ^string) -> bool {
+	starts: [4]i64
+	ends: [4]i64
+	k := split_ndjson_ranges(c.int(fd), size, 4, starts[:], ends[:])
+	if k == 0 {
+		return false
+	}
+	workers := make([]Par_Worker, 4)
+	defer delete(workers)
+	for i in 0 ..< k {
+		workers[i].idx = i
+		workers[i].fd = fd
+		workers[i].mode = MODE_GROUP
+		workers[i].names = names
+		workers[i].start = starts[i]
+		workers[i].end = ends[i]
+	}
+	threads: [3]^thread.Thread
+	nspawn := 0
+	for i in 1 ..< k {
+		threads[nspawn] = thread.create_and_start_with_data(rawptr(&workers[i]), group_thread)
+		nspawn += 1
+	}
+	par_process_range(&workers[0])
+	for i in 0 ..< nspawn {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+	}
+	for i in 0 ..< k {
+		if workers[i].bailed {
+			return false
+		}
+	}
+	for i in 0 ..< k {
+		for b in 0 ..< 1024 {
+			out_counts[b] += workers[i].counts[b]
+		}
+	}
+	for i in 0 ..< k {
+		if workers[i].counts[0] > 0 {
+			out_zero^ = workers[i].zero_raw
+			break
+		}
+	}
+	return true
+}
+
+// Batched 4-way select/update. handled=false yields the byte offset where the
+// 1T path resumes; earlier sub-ranges were already flushed in order.
+par_batched_all :: proc(fd: posix.FD, size: i64, mode: int, sp: ^Select_Plan, root: ^Node, mul2: bool) -> (handled: bool, at: i64) {
+	workers := make([]Par_Worker, 4)
+	defer { for i in 0 ..< 4 { delete(workers[i].line); delete(workers[i].out) }; delete(workers) }
+	shared := new(Batch_Shared)
+	defer free(shared)
+	for i in 0 ..< 4 {
+		workers[i].idx = i
+		workers[i].fd = fd
+		workers[i].shared = shared
+		workers[i].mode = mode
+		workers[i].sp = sp
+		workers[i].root = root
+		workers[i].mul2 = mul2
+	}
+	threads: [3]^thread.Thread
+	for i in 1 ..< 4 {
+		threads[i - 1] = thread.create_and_start_with_data(rawptr(&workers[i]), par_thread)
+	}
+	defer {
+		sync.mutex_lock(&shared.mutex)
+		shared.shutdown = true
+		sync.cond_broadcast(&shared.cond)
+		sync.mutex_unlock(&shared.mutex)
+		for i in 0 ..< 3 {
+			thread.join(threads[i])
+			thread.destroy(threads[i])
+		}
+	}
+	flush()
+	batch_start: i64 = 0
+	sub_s: [4]i64
+	sub_e: [4]i64
+	for batch_start < size {
+		batch_end := min(size, batch_start + (1 << 20))
+		if batch_end < size {
+			batch_end = align_after_newline(fd, batch_end, size)
+		}
+		nsub := split_ranges_in(fd, batch_start, batch_end, 4, sub_s[:], sub_e[:])
+		for t in 0 ..< 4 {
+			if t < nsub {
+				workers[t].start = sub_s[t]
+				workers[t].end = sub_e[t]
+			} else {
+				workers[t].start = batch_end
+				workers[t].end = batch_end
+			}
+			workers[t].bailed = false
+		}
+		sync.mutex_lock(&shared.mutex)
+		shared.generation += 1
+		shared.done_count = 0
+		sync.cond_broadcast(&shared.cond)
+		sync.mutex_unlock(&shared.mutex)
+		par_process_range(&workers[0])
+		sync.mutex_lock(&shared.mutex)
+		for shared.done_count < 3 {
+			sync.cond_wait(&shared.cond, &shared.mutex)
+		}
+		sync.mutex_unlock(&shared.mutex)
+		first_bailed := -1
+		for t in 0 ..< 4 {
+			if t < nsub && workers[t].bailed {
+				first_bailed = t
+				break
+			}
+		}
+		if first_bailed >= 0 {
+			for t in 0 ..< first_bailed {
+				write_fd(posix.FD(posix.STDOUT_FILENO), workers[t].out[:])
+			}
+			return false, sub_s[first_bailed]
+		}
+		for t in 0 ..< 4 {
+			write_fd(posix.FD(posix.STDOUT_FILENO), workers[t].out[:])
+			clear(&workers[t].out)
+		}
+		batch_start = batch_end
+	}
+	return true, size
+}
+
 plan_count :: proc(s: ^Stream) {
+	if psize, pok := can_parallel_stream(s); pok {
+		if total, ok4 := par_count_all(s.fd, psize); ok4 {
+			write_number(f64(total))
+			put("\n")
+			return
+		}
+		posix.lseek(s.fd, 0, .SET)
+	}
 	count := 0
 	if s.whole {
 		last := 0
@@ -1369,6 +1936,21 @@ select_emit :: #force_no_inline proc(sp: ^Select_Plan, found: []string) -> bool 
 	return true
 }
 
+// Worker-safe twin of select_emit: appends to a per-worker dynamic buffer.
+select_emit_dyn :: #force_no_inline proc(sp: ^Select_Plan, found: []string, out: ^[dynamic]u8) -> bool {
+	for i in 0 ..< sp.nobj {
+		if !direct_span_ok(found[i]) {
+			return false
+		}
+	}
+	for i in 0 ..< sp.nobj {
+		append(out, ..transmute([]u8)sp.prefixes[i])
+		append(out, ..transmute([]u8)(found[i] == "" ? "null" : found[i]))
+	}
+	append(out, '}', '\n')
+	return true
+}
+
 g_sel_found: [32]string
 g_sel_top: [32]string
 g_sel_have: [32]bool
@@ -1376,7 +1958,7 @@ g_sel_def: [32]bool
 
 // Single-pass compact scan for plan_select. handled=false means the caller
 // must redo this record through the validating path; nothing is emitted then.
-select_try :: proc(d: []u8, sp: ^Select_Plan) -> bool #no_bounds_check {
+select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynamic]u8) -> bool #no_bounds_check {
 	p := raw_data(d)
 	if len(d) == 0 || p[0] != '{' || sp.cond_nsteps == 0 {
 		return false
@@ -1388,10 +1970,10 @@ select_try :: proc(d: []u8, sp: ^Select_Plan) -> bool #no_bounds_check {
 	}
 	nobj := sp.nobj
 	for i in 0 ..< nobj {
-		g_sel_found[i] = ""
-		g_sel_top[i] = ""
-		g_sel_have[i] = false
-		g_sel_def[i] = false
+		sel.found[i] = ""
+		sel.top[i] = ""
+		sel.have[i] = false
+		sel.def[i] = false
 	}
 	cond_top := ""
 	cond_span := ""
@@ -1419,7 +2001,12 @@ select_try :: proc(d: []u8, sp: ^Select_Plan) -> bool #no_bounds_check {
 			}
 			key := string(d[j + 1:k - 1])
 			v := k + 1
-			e := fast_skip_val(d, v, false)
+			e := -1
+			if skipped_after_false && v < len(d) && p[v] == '{' && key != cwant {
+				e = fast_skip_obj_flat(d, v)
+			} else {
+				e = fast_skip_val(d, v, false)
+			}
 			if e < 0 {
 				return false
 			}
@@ -1467,29 +2054,29 @@ select_try :: proc(d: []u8, sp: ^Select_Plan) -> bool #no_bounds_check {
 						continue
 					}
 					if sp.out_nsteps[i] == 1 {
-						g_sel_found[i] = val
-						g_sel_have[i] = true
-						g_sel_def[i] = false
+						sel.found[i] = val
+						sel.have[i] = true
+						sel.def[i] = false
 					} else if sp.out_nsteps[i] == 2 {
 						if len(val) == 0 || val[0] != '{' {
 							return false
 						}
 						if v == nest_v && sp.out_second[i] == nest_want {
-							g_sel_found[i] = nest_s >= 0 ? string(d[nest_s:nest_e]) : ""
+							sel.found[i] = nest_s >= 0 ? string(d[nest_s:nest_e]) : ""
 						} else {
 							ns, ne, _, nok := scan_nested_span(d, v, sp.out_second[i])
 							if !nok {
 								return false
 							}
 							nest_v, nest_want, nest_s, nest_e = v, sp.out_second[i], ns, ne
-							g_sel_found[i] = ns >= 0 ? string(d[ns:ne]) : ""
+							sel.found[i] = ns >= 0 ? string(d[ns:ne]) : ""
 						}
-						g_sel_have[i] = true
-						g_sel_def[i] = false
+						sel.have[i] = true
+						sel.def[i] = false
 					} else {
-						g_sel_top[i] = val
-						g_sel_def[i] = true
-						g_sel_have[i] = false
+						sel.top[i] = val
+						sel.def[i] = true
+						sel.have[i] = false
 					}
 				}
 			}
@@ -1535,17 +2122,20 @@ select_try :: proc(d: []u8, sp: ^Select_Plan) -> bool #no_bounds_check {
 		return true
 	}
 	for i in 0 ..< nobj {
-		if !g_sel_have[i] && g_sel_def[i] {
-			lv, ok := lookup(g_sel_top[i], sp.out_rest[i])
+		if !sel.have[i] && sel.def[i] {
+			lv, ok := lookup(sel.top[i], sp.out_rest[i])
 			if !ok {
 				return false
 			}
-			g_sel_found[i] = lv
-			g_sel_have[i] = true
-			g_sel_def[i] = false
+			sel.found[i] = lv
+			sel.have[i] = true
+			sel.def[i] = false
 		}
 	}
-	return select_emit(sp, g_sel_found[:nobj])
+	if out != nil {
+		return select_emit_dyn(sp, sel.found[:nobj], out)
+	}
+	return select_emit(sp, sel.found[:nobj])
 }
 
 plan_select :: proc(s: ^Stream, root: ^Node) {
@@ -1614,9 +2204,19 @@ plan_select :: proc(s: ^Stream, root: ^Node) {
 			sp.out_second[i] = p.steps[1].name
 		}
 	}
+	if prefixes_ok {
+		if psize, pok := can_parallel_stream(s); pok {
+			if handled, at := par_batched_all(s.fd, psize, MODE_SELECT, &sp, root, false); handled {
+				return
+			} else {
+				posix.lseek(s.fd, posix.off_t(at), .SET)
+			}
+		}
+	}
+	sel_scratch: Select_Scratch
 	records: for {
 		record := next_record(s, nil, nil, .Raw) or_break
-		if prefixes_ok && select_try(record.text, &sp) {
+		if prefixes_ok && select_try(record.text, &sp, &sel_scratch, nil) {
 			continue
 		}
 		canonical := false
@@ -1912,22 +2512,46 @@ parse_small_int :: #force_inline proc(span: string) -> (f64, bool) {
 plan_update :: proc(s: ^Stream, root: ^Node) {
 	name := [1]string{root.a.steps[0].name}
 	found: [1]string
+	mul2 := is_mul2_expr(root.b)
+	if psize, pok := can_parallel_stream(s); pok {
+		if handled, at := par_batched_all(s.fd, psize, MODE_UPDATE, nil, root, mul2); handled {
+			return
+		} else {
+			posix.lseek(s.fd, posix.off_t(at), .SET)
+		}
+	}
 	for {
 		record := next_record(s, name[:], found[:], .Update) or_break
-		reset_pool()
-		// reset_pool frees temp memory; spans and record point into the stream
+		// spans and record point into the stream; the pool is reset only on
+		// the general fallback paths below.
 		rec := string(record.text)
 		if record.canonical && rec[0] == '{' {
 			span := found[0]
 			if span != "" && (span[0] == '-' || (span[0] >= '0' && span[0] <= '9')) {
-				if is_mul2_expr(root.b) {
+				if mul2 {
 					mbuf: [64]u8
 					if fs_mul, ok_mul := fast_mul2_decimal(span, mbuf[:]); ok_mul {
 						at_mul := int(uintptr(raw_data(span)) - uintptr(raw_data(rec)))
-						put(rec[:at_mul])
-						put(fs_mul)
-						put(rec[at_mul + len(span):])
-						put("\n")
+						tail_mul := rec[at_mul + len(span):]
+						need_mul := at_mul + len(fs_mul) + len(tail_mul) + 1
+						if need_mul > len(out_buf) - out_len {
+							flush()
+						}
+						if need_mul <= len(out_buf) {
+							copy(out_buf[out_len:], rec[:at_mul])
+							out_len += at_mul
+							copy(out_buf[out_len:], fs_mul)
+							out_len += len(fs_mul)
+							copy(out_buf[out_len:], tail_mul)
+							out_len += len(tail_mul)
+							out_buf[out_len] = '\n'
+							out_len += 1
+						} else {
+							put(rec[:at_mul])
+							put(fs_mul)
+							put(tail_mul)
+							put("\n")
+						}
 						continue
 					}
 				}
@@ -1964,6 +2588,7 @@ plan_update :: proc(s: ^Stream, root: ^Node) {
 						continue
 					}
 				}
+				reset_pool()
 				result, ok := eval(root.b, parse_span(span))
 				if ok {
 					// span is a slice of rec, so its offset is the pointer difference
@@ -1980,6 +2605,7 @@ plan_update :: proc(s: ^Stream, root: ^Node) {
 				}
 			}
 		}
+		reset_pool()
 		run_general(root, record.text, false, false)
 	}
 }
@@ -2087,8 +2713,19 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 	}
 	mem.zero(&g_group_counts[0], size_of(g_group_counts))
 	zero_raw := ""
+	skip_loop := false
+	if bucket_ok {
+		if psize, pok := can_parallel_stream(s); pok {
+			if par_group_all(s.fd, psize, names[:1], &g_group_counts, &zero_raw) {
+				skip_loop = true
+			} else {
+				posix.lseek(s.fd, 0, .SET)
+			}
+		}
+	}
 	rec_names := bucket_ok ? names[:1] : names
 	rec_spans := bucket_ok ? spans[:1] : spans
+	if !skip_loop {
 	for {
 		record := next_record(s, rec_names, rec_spans, .Fields) or_break
 		rec := string(record.text)
@@ -2150,6 +2787,7 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 			g.first[i] = strings.clone(value)
 		}
 		inject_at(&groups, lo, g)
+	}
 	}
 
 	all_groups := groups

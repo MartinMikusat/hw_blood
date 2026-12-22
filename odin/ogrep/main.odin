@@ -264,7 +264,7 @@ search_gzip :: proc(w: ^Worker, path, prefix: string) {
 		if used == 0 {
 			break
 		}
-		if first && !cfg.text && is_binary(w.data[:used]) {
+		if first && !cfg.text && is_binary(w.data[:min(used, 8192)]) {
 			return
 		}
 		first = false

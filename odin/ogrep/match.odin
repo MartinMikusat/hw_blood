@@ -950,13 +950,11 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int #no_b
 	for i + max_off + 16 <= len(data) {
 		// Skip 64-byte blocks without any candidate.
 		for i + max_off + 64 <= len(data) {
-			any_hit: V16
-			for off := 0; off < 64; off += 16 {
-				a := simd.lanes_eq(load16(p, i + off + o0) | m0, w0)
-				b := simd.lanes_eq(load16(p, i + off + o1) | m1, w1)
-				any_hit = any_hit | (a & b)
-			}
-			if simd.reduce_or(any_hit) != 0 {
+			h0 := simd.lanes_eq(load16(p, i + o0) | m0, w0) & simd.lanes_eq(load16(p, i + o1) | m1, w1)
+			h1 := simd.lanes_eq(load16(p, i + 16 + o0) | m0, w0) & simd.lanes_eq(load16(p, i + 16 + o1) | m1, w1)
+			h2 := simd.lanes_eq(load16(p, i + 32 + o0) | m0, w0) & simd.lanes_eq(load16(p, i + 32 + o1) | m1, w1)
+			h3 := simd.lanes_eq(load16(p, i + 48 + o0) | m0, w0) & simd.lanes_eq(load16(p, i + 48 + o1) | m1, w1)
+			if simd.reduce_or((h0 | h1) | (h2 | h3)) != 0 {
 				break
 			}
 			i += 64
@@ -1075,7 +1073,7 @@ find_any_at :: proc(m: ^Matcher, data: []u8, pos: int) -> bool {
 	return false
 }
 
-check_multi_16 :: #force_inline proc(m: ^Matcher, data: []u8, base: int, eq: V16) -> int #no_bounds_check {
+check_multi_16 :: #force_no_inline proc(m: ^Matcher, data: []u8, base: int, eq: V16) -> int #no_bounds_check {
 	lo, hi := extract_u64_pair(eq)
 	for half in 0 ..< 2 {
 		b := lo if half == 0 else hi
@@ -1107,54 +1105,43 @@ find_multi :: proc(m: ^Matcher, data: []u8, from: int) -> int #no_bounds_check {
 		if n > 3 {
 			v3 = V16(m.lits[3][0])
 		}
-		for ; i + 64 <= len(data); i += 64 {
-			x0 := load16(p, i)
-			x1 := load16(p, i + 16)
-			x2 := load16(p, i + 32)
-			x3 := load16(p, i + 48)
-			eq0 := simd.lanes_eq(x0, v0)
-			eq1 := simd.lanes_eq(x1, v0)
-			eq2 := simd.lanes_eq(x2, v0)
-			eq3 := simd.lanes_eq(x3, v0)
-			if n > 1 {
-				eq0 = eq0 | simd.lanes_eq(x0, v1)
-				eq1 = eq1 | simd.lanes_eq(x1, v1)
-				eq2 = eq2 | simd.lanes_eq(x2, v1)
-				eq3 = eq3 | simd.lanes_eq(x3, v1)
+		for i + 16 <= len(data) {
+			// Pure leaf 64-byte skip: zero calls inside the inner loop.
+			for i + 64 <= len(data) {
+				x0 := load16(p, i)
+				x1 := load16(p, i + 16)
+				x2 := load16(p, i + 32)
+				x3 := load16(p, i + 48)
+				eq0 := simd.lanes_eq(x0, v0)
+				eq1 := simd.lanes_eq(x1, v0)
+				eq2 := simd.lanes_eq(x2, v0)
+				eq3 := simd.lanes_eq(x3, v0)
+				if n > 1 {
+					eq0 = eq0 | simd.lanes_eq(x0, v1)
+					eq1 = eq1 | simd.lanes_eq(x1, v1)
+					eq2 = eq2 | simd.lanes_eq(x2, v1)
+					eq3 = eq3 | simd.lanes_eq(x3, v1)
+				}
+				if n > 2 {
+					eq0 = eq0 | simd.lanes_eq(x0, v2)
+					eq1 = eq1 | simd.lanes_eq(x1, v2)
+					eq2 = eq2 | simd.lanes_eq(x2, v2)
+					eq3 = eq3 | simd.lanes_eq(x3, v2)
+				}
+				if n > 3 {
+					eq0 = eq0 | simd.lanes_eq(x0, v3)
+					eq1 = eq1 | simd.lanes_eq(x1, v3)
+					eq2 = eq2 | simd.lanes_eq(x2, v3)
+					eq3 = eq3 | simd.lanes_eq(x3, v3)
+				}
+				if simd.reduce_or((eq0 | eq1) | (eq2 | eq3)) != 0 {
+					break
+				}
+				i += 64
 			}
-			if n > 2 {
-				eq0 = eq0 | simd.lanes_eq(x0, v2)
-				eq1 = eq1 | simd.lanes_eq(x1, v2)
-				eq2 = eq2 | simd.lanes_eq(x2, v2)
-				eq3 = eq3 | simd.lanes_eq(x3, v2)
+			if i + 16 > len(data) {
+				break
 			}
-			if n > 3 {
-				eq0 = eq0 | simd.lanes_eq(x0, v3)
-				eq1 = eq1 | simd.lanes_eq(x1, v3)
-				eq2 = eq2 | simd.lanes_eq(x2, v3)
-				eq3 = eq3 | simd.lanes_eq(x3, v3)
-			}
-			if simd.reduce_or((eq0 | eq1) | (eq2 | eq3)) == 0 {
-				continue
-			}
-			r := check_multi_16(m, data, i, eq0)
-			if r >= 0 {
-				return r
-			}
-			r = check_multi_16(m, data, i + 16, eq1)
-			if r >= 0 {
-				return r
-			}
-			r = check_multi_16(m, data, i + 32, eq2)
-			if r >= 0 {
-				return r
-			}
-			r = check_multi_16(m, data, i + 48, eq3)
-			if r >= 0 {
-				return r
-			}
-		}
-		for ; i + 16 <= len(data); i += 16 {
 			x := load16(p, i)
 			eq := simd.lanes_eq(x, v0)
 			if n > 1 {
@@ -1170,6 +1157,7 @@ find_multi :: proc(m: ^Matcher, data: []u8, from: int) -> int #no_bounds_check {
 			if r >= 0 {
 				return r
 			}
+			i += 16
 		}
 		for ; i < len(data); i += 1 {
 			if find_any_at(m, data, i) {

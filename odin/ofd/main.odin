@@ -776,10 +776,24 @@ Worker :: struct #align(128) {
 	file_buf:    [dynamic]u8,
 	sub_tasks:   [dynamic]Task,
 	raw_buf:     []u8,
+	rel_arena:     []u8,
+	rel_arena_pos: int,
 	nfa_seen_cur: []bool,
 	nfa_seen_nxt: []bool,
 	nfa_clist:   [dynamic]int,
 	nfa_nlist:   [dynamic]int,
+}
+worker_clone_rel :: proc(w: ^Worker, b: []u8) -> string {
+	if len(b) == 0 { return "" }
+	if w.rel_arena_pos + len(b) > len(w.rel_arena) {
+		sz := max(65536, len(b))
+		w.rel_arena = make([]u8, sz)
+		w.rel_arena_pos = 0
+	}
+	p := w.rel_arena_pos
+	copy(w.rel_arena[p:p + len(b)], b)
+	w.rel_arena_pos = p + len(b)
+	return transmute(string)w.rel_arena[p:p + len(b)]
 }
 Shared :: struct {
 	mutex:     sync.Mutex,
@@ -1150,6 +1164,29 @@ dirent_objtype :: proc(dirfd: posix.FD, name: cstring, dtype: u8) -> u32 {
 	return 0
 }
 
+collect_general_chunk :: proc(w: ^Worker, dfd: posix.FD, buf: []u8, n: int, seen_gitignore, seen_ignore, seen_fdignore: ^bool) {
+	off := 0
+	for off + 21 <= n {
+		old_off := off
+		reclen := int(intrinsics.unaligned_load((^u16)(&buf[old_off + 16])))
+		if reclen < 21 || old_off + reclen > n { break }
+		off = old_off + reclen
+		namlen := int(intrinsics.unaligned_load((^u16)(&buf[old_off + 18])))
+		dtype := buf[old_off + 20]
+		name_off_raw := old_off + 21
+		if namlen == 0 || name_off_raw + namlen >= old_off + reclen { continue }
+		if buf[name_off_raw + namlen] != 0 { continue }
+		name := buf[name_off_raw : name_off_raw + namlen]
+		if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
+		objtype := dirent_objtype(dfd, cast(cstring)(&buf[name_off_raw]), dtype)
+		name_off := len(w.dir_buf)
+		append(&w.dir_buf, ..name)
+		append(&w.dir_buf, u8(0))
+		append(&w.recs, Raw_Rec{name_off = name_off, name_len = namlen, objtype = objtype})
+		if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore^ = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore^ = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore^ = true }
+	}
+}
+
 // ---------- core directory processing ----------
 process_dir :: proc(w: ^Worker, task: Task) {
 	root := &g_cfg.roots[task.root_idx]
@@ -1241,7 +1278,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 						child_rel = w.rel_scratch[:]
 					}
 					append(&w.sub_tasks, Task{
-						rel = str_clone_b(child_rel), depth = entry_depth_fast,
+						rel = worker_clone_rel(w, child_rel), depth = entry_depth_fast,
 						ignore = task.ignore, root_idx = task.root_idx, fd = child_fd,
 					})
 				}
@@ -1250,36 +1287,100 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		return
 	}
 
-	// General path: copy names into dir_buf, detect ignore files, then process.
+	// General path: single-buffer zero-copy fast path when the directory fits
+	// in raw_buf with headroom; otherwise copy names into dir_buf and process.
+	base: i64 = 0
+	n1 := int(getdirentries64(fd, rawptr(&raw_buf[0]), c.size_t(len(raw_buf)), &base))
+	if n1 <= 0 { return }
+	n2 := 0
+	rem := len(raw_buf) - n1
+	if rem >= 2048 {
+		n2 = int(getdirentries64(fd, rawptr(&raw_buf[n1]), c.size_t(rem), &base))
+	}
+	if rem >= 2048 && n2 <= 0 {
+		seen_gitignore := false
+		seen_ignore := false
+		seen_fdignore := false
+		off := 0
+		for off + 21 <= n1 {
+			old_off := off
+			reclen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 16])))
+			if reclen < 21 || old_off + reclen > n1 { break }
+			off = old_off + reclen
+			namlen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 18])))
+			name_off := old_off + 21
+			if namlen == 0 || name_off + namlen >= old_off + reclen { continue }
+			if raw_buf[name_off] != '.' { continue }
+			if raw_buf[name_off + namlen] != 0 { continue }
+			name := raw_buf[name_off : name_off + namlen]
+			if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore = true }
+		}
+		chain := task.ignore
+		if seen_gitignore || seen_ignore || seen_fdignore {
+			chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
+		}
+		entry_depth := task.depth + 1
+		off = 0
+		for off + 21 <= n1 {
+			old_off := off
+			reclen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 16])))
+			if reclen < 21 || old_off + reclen > n1 { break }
+			off = old_off + reclen
+			namlen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 18])))
+			dtype := raw_buf[old_off + 20]
+			name_off := old_off + 21
+			if namlen == 0 || name_off + namlen >= old_off + reclen { continue }
+			if raw_buf[name_off + namlen] != 0 { continue }
+			name := raw_buf[name_off : name_off + namlen]
+			if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
+			objtype := dirent_objtype(dfd, cast(cstring)(&raw_buf[name_off]), dtype)
+			is_dir := objtype == VDIR
+			if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
+			if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
+			if g_cfg.max_depth > 0 && entry_depth > g_cfg.max_depth { continue }
+			clear(&w.rel_scratch)
+			if len(task.rel) > 0 {
+				append(&w.rel_scratch, ..bytes_of(task.rel))
+				append(&w.rel_scratch, '/')
+			}
+			append(&w.rel_scratch, ..name)
+			child_rel := w.rel_scratch[:]
+			if chain != nil {
+				if eval_ignore(chain, child_rel, name, is_dir, w) { continue }
+			}
+			if len(g_cfg.exclude_rules) > 0 {
+				if eval_excludes(child_rel, name, is_dir) { continue }
+			}
+			if pattern_match(w, child_rel, name) && type_ok(objtype) && ext_ok(name, is_dir) {
+				emit_entry(w, name, is_dir)
+			}
+			if is_dir && (g_cfg.max_depth == 0 || entry_depth < g_cfg.max_depth) {
+				child_fd := try_child_fd(fd, cast(cstring)(&raw_buf[name_off]))
+				append(&w.sub_tasks, Task{
+					rel      = worker_clone_rel(w, child_rel),
+					depth    = entry_depth,
+					ignore   = chain,
+					root_idx = task.root_idx,
+					fd       = child_fd,
+				})
+			}
+		}
+		return
+	}
+	// Fallback for huge directories (> raw_buf - 2048): copy into dir_buf/recs.
 	clear(&w.recs)
 	clear(&w.dir_buf)
 	seen_gitignore := false
 	seen_ignore := false
 	seen_fdignore := false
-	base: i64 = 0
+	collect_general_chunk(w, dfd, raw_buf, n1, &seen_gitignore, &seen_ignore, &seen_fdignore)
+	if n2 > 0 {
+		collect_general_chunk(w, dfd, raw_buf[n1:], n2, &seen_gitignore, &seen_ignore, &seen_fdignore)
+	}
 	for {
 		n := int(getdirentries64(fd, rawptr(&raw_buf[0]), c.size_t(len(raw_buf)), &base))
 		if n <= 0 { break }
-		off := 0
-		for off + 21 <= n {
-			old_off := off
-			reclen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 16])))
-			if reclen < 21 || old_off + reclen > n { break }
-			off = old_off + reclen
-			namlen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 18])))
-			dtype := raw_buf[old_off + 20]
-			name_off_raw := old_off + 21
-			if namlen == 0 || name_off_raw + namlen >= old_off + reclen { continue }
-			if raw_buf[name_off_raw + namlen] != 0 { continue }
-			name := raw_buf[name_off_raw : name_off_raw + namlen]
-			if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
-			objtype := dirent_objtype(dfd, cast(cstring)(&raw_buf[name_off_raw]), dtype)
-			name_off := len(w.dir_buf)
-			append(&w.dir_buf, ..name)
-			append(&w.dir_buf, u8(0))
-			append(&w.recs, Raw_Rec{name_off = name_off, name_len = namlen, objtype = objtype})
-			if name_is(name, []u8{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_gitignore = true } else if name_is(name, []u8{'.', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_ignore = true } else if name_is(name, []u8{'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}) { seen_fdignore = true }
-		}
+		collect_general_chunk(w, dfd, raw_buf, n, &seen_gitignore, &seen_ignore, &seen_fdignore)
 	}
 	chain := task.ignore
 	if seen_gitignore || seen_ignore || seen_fdignore {
@@ -1313,7 +1414,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		if is_dir && (g_cfg.max_depth == 0 || entry_depth < g_cfg.max_depth) {
 			child_fd := try_child_fd(c.int(dfd), transmute(cstring)(rawptr(&w.dir_buf[rec.name_off])))
 			sub := Task{
-				rel      = str_clone_b(child_rel),
+				rel      = worker_clone_rel(w, child_rel),
 				depth    = entry_depth,
 				ignore   = chain,
 				root_idx = task.root_idx,

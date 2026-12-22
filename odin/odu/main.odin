@@ -19,6 +19,8 @@ foreign libc {
 	getattrlistbulk :: proc(dirfd: c.int, alist: ^Attrlist, buf: rawptr, bufsize: c.size_t, options: u64) -> c.int ---
 	@(link_name = "sysconf")
 	sys_sysconf :: proc(name: c.int) -> c.long ---
+	@(link_name = "fdopendir")
+	sys_fdopendir :: proc(fd: c.int) -> posix.DIR ---
 	@(link_name = "pthread_set_qos_class_self_np")
 	pthread_set_qos_class_self_np :: proc(qos_class: c.uint, relative_priority: c.int) -> c.int ---
 	malloc :: proc(size: c.size_t) -> rawptr ---
@@ -399,14 +401,18 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 		} else {
 			queued := false
 			sync.mutex_lock(&shared.mutex)
+			should_wake := false
 			if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) < MAX_QUEUED_FDS {
 				append(&shared.queue, Work_Item{fd = child_fd})
 				sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
 				sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
-				sync.cond_broadcast(&shared.cond)
+				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
 				queued = true
 			}
 			sync.mutex_unlock(&shared.mutex)
+			if should_wake {
+				sync.cond_broadcast(&shared.cond)
+			}
 			if !queued {
 				process_dir_bulk(w, child_fd, depth + 1)
 			}
@@ -414,13 +420,22 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 	}
 }
 
-process_dir_readdir :: proc(w: ^Worker, path: cstring, children: ^[dynamic]cstring) {
-	dirp := posix.opendir(path)
+process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
+	dirp := sys_fdopendir(fd)
 	if dirp == nil {
+		sys_close(fd)
 		return
 	}
 	defer posix.closedir(dirp)
-	fd := posix.dirfd(dirp)
+
+	saved_arena := len(w.name_arena)
+	child_start := len(w.offsets)
+	saved_spill := len(w.spill)
+	defer {
+		resize(&w.name_arena, saved_arena)
+		resize(&w.offsets, child_start)
+		resize(&w.spill, saved_spill)
+	}
 
 	for {
 		ent := posix.readdir(dirp)
@@ -438,7 +453,7 @@ process_dir_readdir :: proc(w: ^Worker, path: cstring, children: ^[dynamic]cstri
 			continue
 		}
 		st: posix.stat_t
-		if posix.fstatat(fd, name, &st, posix.AT_Flags{.SYMLINK_NOFOLLOW}) != .OK {
+		if posix.fstatat(posix.FD(fd), name, &st, posix.AT_Flags{.SYMLINK_NOFOLLOW}) != .OK {
 			continue
 		}
 		alloc_size := i64(st.st_blocks) * 512
@@ -451,7 +466,12 @@ process_dir_readdir :: proc(w: ^Worker, path: cstring, children: ^[dynamic]cstri
 			if total_size > 0 {
 				w.apparent += total_size
 			}
-			append(children, join_path_raw(path, name_ptr, name_len))
+			off := len(w.name_arena)
+			append(&w.offsets, off)
+			if name_len > 0 {
+				append(&w.name_arena, ..mem.slice_ptr(cast(^u8)name_ptr, name_len))
+			}
+			append(&w.name_arena, 0)
 		} else {
 			if posix.S_ISLNK(st.st_mode) {
 				w.symlinks += 1
@@ -475,32 +495,110 @@ process_dir_readdir :: proc(w: ^Worker, path: cstring, children: ^[dynamic]cstri
 			}
 		}
 	}
+
+	shared := w.shared
+	children_end := len(w.offsets)
+	child_count := children_end - child_start
+
+	if child_count > 1 {
+		waiting_hint := sync.atomic_load_explicit(&shared.waiting, .Relaxed)
+		queued_hint := sync.atomic_load_explicit(&shared.queued, .Relaxed)
+		if waiting_hint > 0 || (depth < MAX_DFS_DEPTH && queued_hint < shared.num_workers * 6) {
+			avail := MAX_QUEUED_FDS - sync.atomic_load_explicit(&shared.queued_fds, .Relaxed)
+			if avail > 0 {
+				spill_count := child_count - 1
+				if spill_count > avail {
+					spill_count = avail
+				}
+				for i := 0; i < spill_count; i += 1 {
+					off := w.offsets[child_start + i]
+					cname := cast(cstring)(&w.name_arena[off])
+					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+					if child_fd >= 0 {
+						append(&w.spill, Work_Item{fd = child_fd})
+					}
+				}
+				pushed := 0
+				if len(w.spill) > saved_spill {
+					should_wake := false
+					sync.mutex_lock(&shared.mutex)
+					for j := saved_spill; j < len(w.spill); j += 1 {
+						if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) >= MAX_QUEUED_FDS {
+							break
+						}
+						append(&shared.queue, w.spill[j])
+						sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
+						sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
+						pushed += 1
+					}
+					if pushed > 0 {
+						should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
+					}
+					sync.mutex_unlock(&shared.mutex)
+					if should_wake {
+						sync.cond_broadcast(&shared.cond)
+					}
+				}
+				spill_end := len(w.spill)
+				for j := saved_spill + pushed; j < spill_end; j += 1 {
+					process_dir_readdir(w, w.spill[j].fd, depth + 1)
+				}
+				for ci := child_start + spill_count; ci < children_end; ci += 1 {
+					off := w.offsets[ci]
+					cname := cast(cstring)(&w.name_arena[off])
+					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+					if child_fd < 0 {
+						continue
+					}
+					process_dir_readdir(w, child_fd, depth + 1)
+				}
+				return
+			}
+		}
+	}
+
+	for ci := child_start; ci < children_end; ci += 1 {
+		off := w.offsets[ci]
+		cname := cast(cstring)(&w.name_arena[off])
+		child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		if child_fd < 0 {
+			continue
+		}
+		if depth < MAX_DFS_DEPTH {
+			process_dir_readdir(w, child_fd, depth + 1)
+		} else {
+			queued := false
+			should_wake := false
+			sync.mutex_lock(&shared.mutex)
+			if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) < MAX_QUEUED_FDS {
+				append(&shared.queue, Work_Item{fd = child_fd})
+				sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
+				sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
+				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
+				queued = true
+			}
+			sync.mutex_unlock(&shared.mutex)
+			if should_wake {
+				sync.cond_broadcast(&shared.cond)
+			}
+			if !queued {
+				process_dir_readdir(w, child_fd, depth + 1)
+			}
+		}
+	}
 }
 
 process_path :: proc(w: ^Worker, path: cstring) {
-	if !w.shared.readdir {
-		fd := sys_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-		free_cstring(path)
-		if fd >= 0 {
-			process_dir_bulk(w, fd, 0)
-		}
+	fd := sys_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+	free_cstring(path)
+	if fd < 0 {
 		return
 	}
-	clear(&w.children)
-	process_dir_readdir(w, path, &w.children)
-
-	if len(w.children) > 0 {
-		shared := w.shared
-		sync.mutex_lock(&shared.mutex)
-		for child in w.children {
-			append(&shared.queue, Work_Item{fd = -1, path = child})
-			sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
-		}
-		clear(&w.children)
-		sync.cond_broadcast(&shared.cond)
-		sync.mutex_unlock(&shared.mutex)
+	if w.shared.readdir {
+		process_dir_readdir(w, fd, 0)
+	} else {
+		process_dir_bulk(w, fd, 0)
 	}
-	free_cstring(path)
 }
 
 worker_run :: proc(w: ^Worker) {
@@ -553,7 +651,11 @@ worker_run :: proc(w: ^Worker) {
 		}
 
 		if item.fd >= 0 {
-			process_dir_bulk(w, item.fd, 0)
+			if shared.readdir {
+				process_dir_readdir(w, item.fd, 0)
+			} else {
+				process_dir_bulk(w, item.fd, 0)
+			}
 		} else {
 			process_path(w, item.path)
 		}
