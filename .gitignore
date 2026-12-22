@@ -2,6 +2,14 @@ references/
 testdata/
 bin/
 hello/hello
+lang_probe/lang_probe
+http_demo/bench_client
+http_demo/server_c
+http_demo/server_go
+http_demo/server_odin
+http_demo/server_odin_dbg
+http_demo/server_odin_nobc
+*.o
 *.dSYM/
 .DS_Store
 .commandcode/
