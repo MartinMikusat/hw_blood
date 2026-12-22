@@ -417,7 +417,7 @@ fast_skip_key :: #force_inline proc(d: []u8, pos: int) -> int #no_bounds_check {
 		if c == '"' {
 			return j + 1
 		}
-		if c == '\\' || c == 0x7f {
+		if c == '\\' || c == 0x7f || c < 0x20 {
 			return -1
 		}
 		j += 1
@@ -433,12 +433,15 @@ fast_skip_str :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 	v_q: #simd[16]u8 = '"'
 	v_s: #simd[16]u8 = '\\'
 	v_d: #simd[16]u8 = 0x7f
+	v_top: #simd[16]u8 = 0xe0
+	v_zero: #simd[16]u8 = 0
 	for j < len(d) {
 		if j + 16 <= len(d) {
 			v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(d[j:])))
 			hits := simd.bit_or(simd.lanes_eq(v, v_q), simd.lanes_eq(v, v_s))
 			if strict {
 				hits = simd.bit_or(hits, simd.lanes_eq(v, v_d))
+				hits = simd.bit_or(hits, simd.lanes_eq(simd.bit_and(v, v_top), v_zero))
 			}
 			lo, hi := hit_masks(hits)
 			if lo != 0 {
@@ -454,7 +457,7 @@ fast_skip_str :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 		if c == '"' {
 			return j + 1
 		}
-		if strict && (c == '\\' || c == 0x7f) {
+		if strict && (c == '\\' || c == 0x7f || c < 0x20) {
 			return -1
 		}
 		j += c == '\\' ? 2 : 1
@@ -710,13 +713,20 @@ fast_skip_val :: #force_inline proc(d: []u8, pos: int, strict: bool) -> int #no_
 		return -1
 	}
 	j := pos
-	for j < len(d) && p[j] != ',' && p[j] != '}' && p[j] != ' ' && p[j] != '\t' {
+	for j < len(d) && p[j] != ',' && p[j] != '}' && p[j] != ']' && p[j] != ' ' && p[j] != '\t' && p[j] != '\r' && p[j] != '\n' {
 		if strict && (p[j] == 'e' || p[j] == 'E') && p[pos] != 't' && p[pos] != 'f' {
 			return -1
 		}
 		j += 1
 	}
-	return j > pos ? j : -1
+	if j <= pos {
+		return -1
+	}
+	tok := string(d[pos:j])
+	if tok != "true" && tok != "false" && tok != "null" && !valid_json_number(tok) {
+		return -1
+	}
+	return j
 }
 
 // d is one line that starts with '{' and ends with '}'.
@@ -1047,7 +1057,7 @@ scalar :: proc(span: string) -> (Value, bool) {
 	if span[0] == '{' || span[0] == '[' {
 		return {}, false
 	}
-	return parse_span(span), true
+	return parse_span_checked(span)
 }
 
 write_span :: proc(span: string) {
@@ -1129,6 +1139,10 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int, sv
 		if depth == 0 && !in_str {
 			c := ptr[i]
 			if c == '{' {
+				if saw_obj {
+					count^ = local_count
+					return line_start
+				}
 				saw_obj = true
 				depth = 1
 			} else if c == '\n' {
@@ -1416,12 +1430,10 @@ Batch_Shared :: struct {
 }
 
 MODE_COUNT :: 0
-MODE_GROUP :: 1
 MODE_SELECT :: 2
 MODE_UPDATE :: 3
 
 Par_Worker :: struct {
-	idx:     int,
 	fd:      posix.FD,
 	shared:  ^Batch_Shared,
 	start:   i64,
@@ -1432,9 +1444,7 @@ Par_Worker :: struct {
 	root:    ^Node,
 	mul2:    bool,
 	names:   []string,
-	spans1:  [1]string,
 	counts:  [1024]i64,
-	zero_raw: string,
 	count:   int,
 	buf:     [STREAM_CHUNK]u8,
 	line:    [dynamic]u8,
@@ -1459,24 +1469,6 @@ par_process_line :: proc(w: ^Par_Worker, raw: []u8) -> bool {
 		return true
 	}
 	switch w.mode {
-	case MODE_GROUP:
-		if len(w.names) != 1 {
-			return false
-		}
-		span, okf := fast_one_field_obj(d, w.names[0])
-		if !okf {
-			return false
-		}
-		w.spans1[0] = span
-		bk, bok := span_bucket(span)
-		if !bok {
-			return false
-		}
-		if bk == 0 && w.counts[0] == 0 && span == "-0" {
-			w.zero_raw = "-0"
-		}
-		w.counts[bk] += 1
-		return true
 	case MODE_SELECT:
 		return select_try(d, w.sp, &w.sel, &w.out)
 	case MODE_UPDATE:
@@ -3298,7 +3290,6 @@ par_count_all :: proc(fd: posix.FD, size: i64) -> (total: int, ok: bool) {
 	workers := make([]Par_Worker, 4)
 	defer delete(workers)
 	for i in 0 ..< k {
-		workers[i].idx = i
 		workers[i].fd = fd
 		workers[i].mode = MODE_COUNT
 		workers[i].start = starts[i]
@@ -3337,9 +3328,7 @@ par_group_all :: proc(fd: posix.FD, size: i64, names: []string, out_counts: ^[10
 	workers := make([]Par_Worker, 4)
 	defer delete(workers)
 	for i in 0 ..< k {
-		workers[i].idx = i
 		workers[i].fd = fd
-		workers[i].mode = MODE_GROUP
 		workers[i].names = names
 		workers[i].start = starts[i]
 		workers[i].end = ends[i]
@@ -3365,12 +3354,6 @@ par_group_all :: proc(fd: posix.FD, size: i64, names: []string, out_counts: ^[10
 			out_counts[b] += workers[i].counts[b]
 		}
 	}
-	for i in 0 ..< k {
-		if workers[i].counts[0] > 0 {
-			out_zero^ = workers[i].zero_raw
-			break
-		}
-	}
 	return true
 }
 
@@ -3382,7 +3365,6 @@ par_batched_all :: proc(fd: posix.FD, size: i64, mode: int, sp: ^Select_Plan, ro
 	shared := new(Batch_Shared)
 	defer free(shared)
 	for i in 0 ..< 4 {
-		workers[i].idx = i
 		workers[i].fd = fd
 		workers[i].shared = shared
 		workers[i].mode = mode
@@ -3531,7 +3513,7 @@ match_select :: proc(root: ^Node) -> bool {
 			return false
 		}
 		for j in 0 ..< i {
-			if root.b.keys[i] == root.b.keys[j] {
+			if key_equal(root.b.keys[i], root.b.keys[j]) {
 				return false
 			}
 		}
@@ -3611,6 +3593,52 @@ scan_nested_span :: proc(d: []u8, start: int, want: string) -> (s, e, obj_end: i
 	}
 }
 
+valid_json_number :: proc(s: string) -> bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i += 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	if s[i] == '0' {
+		i += 1
+		if i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			return false
+		}
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i += 1
+		}
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i += 1
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i += 1
+		}
+		if i == start {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i += 1
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i += 1
+		}
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i += 1
+		}
+		if i == start {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
 // Spans write_span would emit verbatim (plain strings and literal tokens).
 direct_span_ok :: proc(span: string) -> bool {
 	if span == "" {
@@ -3619,7 +3647,7 @@ direct_span_ok :: proc(span: string) -> bool {
 	switch span[0] {
 	case '"':
 		for i in 1 ..< len(span) {
-			if span[i] == '\\' || span[i] == 0x7f {
+			if span[i] == '\\' || span[i] == 0x7f || span[i] < 0x20 {
 				return false
 			}
 		}
@@ -3633,13 +3661,7 @@ direct_span_ok :: proc(span: string) -> bool {
 	case 'n':
 		return span == "null"
 	case:
-		for i in 0 ..< len(span) {
-			c := span[i]
-			if !(c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' || (c >= '0' && c <= '9')) {
-				return false
-			}
-		}
-		return len(span) > 0
+		return valid_json_number(span)
 	}
 }
 
@@ -3682,11 +3704,20 @@ cond_keep :: #force_inline proc(sp: ^Select_Plan, span: string) -> (known, keep:
 		if j < len(span) {
 			n: i64 = 0
 			is_int := true
+			istart := j
+			ndig := 0
 			for ; j < len(span); j += 1 {
 				c := span[j]
 				if c < '0' || c > '9' {
 					is_int = false
 					break
+				}
+				if ndig > 0 && span[istart] == '0' {
+					return false, false
+				}
+				ndig += 1
+				if ndig > 18 {
+					return false, false
 				}
 				n = n * 10 + i64(c - '0')
 			}
@@ -3752,11 +3783,6 @@ select_emit_dyn :: #force_no_inline proc(sp: ^Select_Plan, found: []string, out:
 	append(out, '}', '\n')
 	return true
 }
-
-g_sel_found: [32]string
-g_sel_top: [32]string
-g_sel_have: [32]bool
-g_sel_def: [32]bool
 
 // Single-pass compact scan for plan_select. handled=false means the caller
 // must redo this record through the validating path; nothing is emitted then.
@@ -3975,13 +4001,13 @@ plan_select :: proc(s: ^Stream, root: ^Node) {
 					prefixes_ok = false
 				}
 			}
-			start := at
-			prefix_buf[at] = i == 0 ? '{' : ','
-			at += 1
-			if at + len(key) + 1 > len(prefix_buf) {
+			if at + 1 + len(key) + 1 > len(prefix_buf) {
 				prefixes_ok = false
 				break
 			}
+			start := at
+			prefix_buf[at] = i == 0 ? '{' : ','
+			at += 1
 			copy(prefix_buf[at:], key)
 			at += len(key)
 			prefix_buf[at] = ':'
@@ -4519,6 +4545,16 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 	groups: [dynamic]Group
 	n := len(obj.list) + 1
 	names, spans := make([]string, n), make([]string, n)
+	ok := false
+	defer if !ok {
+		for &g in groups {
+			delete(g.key.raw)
+			delete(g.first)
+		}
+		delete(groups)
+		delete(names)
+		delete(spans)
+	}
 	names[0] = first_name(key_steps)
 	for c, i in obj.list {
 		if c.op != .Length {
@@ -4621,6 +4657,8 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 				value, vok = resolve(rec, spans[i + 1], c.steps[1:])
 			}
 			if !vok {
+				delete(g.key.raw)
+				delete(g.first)
 				return false
 			}
 			g.first[i] = strings.clone(value)
@@ -4676,7 +4714,11 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 			if c.op == .Length {
 				v = number(f64(g.count))
 			} else if g.first[i] != "" {
-				v = parse_span(g.first[i])
+				pok: bool
+				v, pok = parse_span_checked(g.first[i])
+				if !pok {
+					return false
+				}
 			}
 			put_member(base, obj.keys[i], v)
 		}
@@ -4685,6 +4727,7 @@ plan_group :: proc(s: ^Stream, root: ^Node, pretty: bool) -> bool {
 		append(&scratch_vals, o)
 	}
 	emit(make_array(scratch_vals[:]), pretty, false)
+	ok = true
 	return true
 }
 

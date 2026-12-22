@@ -202,6 +202,10 @@ p_path :: proc(p: ^Parser) -> ^Node {
 		if p.pos < len(p.src) && p.src[p.pos] == '.' {
 			p.pos += 1
 			dot = true
+			if p.pos >= len(p.src) {
+				p.failed = true
+				break
+			}
 		} else if !(p.pos < len(p.src) && p.src[p.pos] == '[') {
 			break
 		}

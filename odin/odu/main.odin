@@ -55,6 +55,7 @@ VLNK :: u32(5)
 O_RDONLY :: c.int(0)
 O_DIRECTORY :: c.int(0x0010_0000)
 O_CLOEXEC :: c.int(0x0100_0000)
+O_NOFOLLOW :: c.int(0x0100)
 
 Attrlist :: struct {
 	bitmapcount: u16,
@@ -113,6 +114,9 @@ Shared :: struct {
 	readdir:     bool,
 	stat_dirs:   bool,
 	json:        bool,
+	// Set to 1 (atomically) as soon as any directory or root could not be
+	// opened/read, so main() can exit with a non-zero status.
+	had_error: i32,
 }
 
 Worker :: struct #align(128) {
@@ -146,9 +150,60 @@ free_cstring :: proc(s: cstring) {
 
 MAX_QUEUED_FDS :: 1024
 MAX_DFS_DEPTH :: 64
+// Maximum number of child directories opened speculatively per spill batch.
+MAX_SPILL_BATCH :: 16
+
+report_open_error :: proc(shared: ^Shared, path: cstring) {
+	sync.atomic_store_explicit(&shared.had_error, 1, .Relaxed)
+	fmt.eprintfln("odu: cannot open '%s'", path)
+}
+
+// Reserve one slot of the global open-FD budget *before* opening a child, so
+// that queued + in-flight directory FDs can never exceed MAX_QUEUED_FDS.
+reserve_queued_fd :: proc(shared: ^Shared) -> bool {
+	old := sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
+	if old >= MAX_QUEUED_FDS {
+		sync.atomic_add_explicit(&shared.queued_fds, -1, .Relaxed)
+		return false
+	}
+	return true
+}
+
+release_queued_fd :: proc(shared: ^Shared) {
+	sync.atomic_add_explicit(&shared.queued_fds, -1, .Relaxed)
+}
+
+// Open a child directory by name and close over TOCTOU: O_NOFOLLOW ensures a
+// symlink swapped in after the bulk/readdir sweep can neither escape the tree
+// nor create a loop. EMFILE/ENFILE are retried (after waking the other workers
+// so they drain their queued descriptors) instead of silently dropping a
+// whole subtree.
+open_child_dir :: proc(w: ^Worker, dirfd: c.int, name: cstring) -> c.int {
+	for attempt := 0; attempt < 4; attempt += 1 {
+		fd := sys_openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+		if fd >= 0 {
+			return fd
+		}
+		err := posix.errno()
+		if err != .EMFILE && err != .ENFILE {
+			report_open_error(w.shared, name)
+			return -1
+		}
+		sync.cond_broadcast(&w.shared.cond)
+	}
+	report_open_error(w.shared, name)
+	return -1
+}
 
 process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
-	defer sys_close(fd)
+	// fd_owned is cleared when the descriptor is handed to fdopendir/closedir
+	// by the readdir fallback, so it is never closed twice.
+	fd_owned := true
+	defer {
+		if fd_owned {
+			sys_close(fd)
+		}
+	}
 
 	fileattr := ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE
 	if w.shared.json {
@@ -169,11 +224,21 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 		resize(&w.spill, saved_spill)
 	}
 
+	processed := false
+	bulk_failed := false
 	for {
 		n := getattrlistbulk(fd, &alist, rawptr(raw_data(w.buf)), c.size_t(len(w.buf)), 0)
-		if n <= 0 {
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			bulk_failed = true
 			break
 		}
+		if n == 0 {
+			break
+		}
+		processed = true
 		buf_end := uintptr(raw_data(w.buf)) + uintptr(len(w.buf))
 		rec := uintptr(raw_data(w.buf))
 		for i := 0; i < int(n); i += 1 {
@@ -314,6 +379,18 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 		}
 	}
 
+	if bulk_failed {
+		if !processed && posix.lseek(posix.FD(fd), 0, .SET) >= 0 {
+			// getattrlistbulk is unusable here (EIO/ENOTSUP/...). Rewind and hand
+			// this directory to the readdir path, which takes ownership of fd.
+			fd_owned = false
+			process_dir_readdir(w, fd, depth)
+			return
+		}
+		fmt.eprintln("odu: cannot read directory")
+		sync.atomic_store_explicit(&w.shared.had_error, 1, .Seq_Cst)
+	}
+
 	shared := w.shared
 	children_end := len(w.offsets)
 	child_count := children_end - child_start
@@ -322,87 +399,77 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 		waiting_hint := sync.atomic_load_explicit(&shared.waiting, .Relaxed)
 		queued_hint := sync.atomic_load_explicit(&shared.queued, .Relaxed)
 		if waiting_hint > 0 || (depth < MAX_DFS_DEPTH && queued_hint < shared.num_workers * 6) {
-			avail := MAX_QUEUED_FDS - sync.atomic_load_explicit(&shared.queued_fds, .Relaxed)
-			if avail > 0 {
-				spill_count := child_count - 1
-				if spill_count > avail {
-					spill_count = avail
-				}
-				for i := 0; i < spill_count; i += 1 {
-					off := w.offsets[child_start + i]
-					cname := cast(cstring)(&w.name_arena[off])
-					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-					if child_fd >= 0 {
-						append(&w.spill, Work_Item{fd = child_fd})
-					}
-				}
-				pushed := 0
-				if len(w.spill) > saved_spill {
-					should_wake := false
-					sync.mutex_lock(&shared.mutex)
-					for j := saved_spill; j < len(w.spill); j += 1 {
-						if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) >= MAX_QUEUED_FDS {
-							break
-						}
-						append(&shared.queue, w.spill[j])
-						sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
-						sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
-						pushed += 1
-					}
-					if pushed > 0 {
-						should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
-					}
-					sync.mutex_unlock(&shared.mutex)
-					if should_wake {
-						sync.cond_broadcast(&shared.cond)
-					}
-				}
-				spill_end := len(w.spill)
-				for j := saved_spill + pushed; j < spill_end; j += 1 {
-					process_dir_bulk(w, w.spill[j].fd, depth + 1)
-				}
-				for ci := child_start + spill_count; ci < children_end; ci += 1 {
-					off := w.offsets[ci]
-					cname := cast(cstring)(&w.name_arena[off])
-					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-					if child_fd < 0 {
-						continue
-					}
-					process_dir_bulk(w, child_fd, depth + 1)
-				}
-				return
+			spill_count := child_count - 1
+			if spill_count > MAX_SPILL_BATCH {
+				spill_count = MAX_SPILL_BATCH
 			}
+			opened := 0
+			consumed := 0
+			for i := 0; i < spill_count; i += 1 {
+				// Reserve the budget slot *before* openat: the total number of
+				// queued + in-flight directory FDs across all workers can then
+				// never exceed MAX_QUEUED_FDS.
+				if !reserve_queued_fd(shared) {
+					break
+				}
+				consumed += 1
+				off := w.offsets[child_start + i]
+				cname := cast(cstring)(&w.name_arena[off])
+				child_fd := open_child_dir(w, fd, cname)
+				if child_fd < 0 {
+					release_queued_fd(shared)
+					continue
+				}
+				append(&w.spill, Work_Item{fd = child_fd})
+				opened += 1
+			}
+			// Children not attempted here are handled by the direct loop below.
+			spill_count = consumed
+			if opened > 0 {
+				should_wake := false
+				sync.mutex_lock(&shared.mutex)
+				for j := saved_spill; j < len(w.spill); j += 1 {
+					append(&shared.queue, w.spill[j])
+					sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
+				}
+				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
+				sync.mutex_unlock(&shared.mutex)
+				if should_wake {
+					sync.cond_broadcast(&shared.cond)
+				}
+			}
+			for ci := child_start + spill_count; ci < children_end; ci += 1 {
+				off := w.offsets[ci]
+				cname := cast(cstring)(&w.name_arena[off])
+				child_fd := open_child_dir(w, fd, cname)
+				if child_fd < 0 {
+					continue
+				}
+				if depth >= MAX_DFS_DEPTH {
+					// Never recurse past MAX_DFS_DEPTH: the worker loop picks this
+					// child up iteratively at depth 0.
+					append(&w.local_queue, Work_Item{fd = child_fd})
+					continue
+				}
+				process_dir_bulk(w, child_fd, depth + 1)
+			}
+			return
 		}
 	}
 
 	for ci := child_start; ci < children_end; ci += 1 {
 		off := w.offsets[ci]
 		cname := cast(cstring)(&w.name_arena[off])
-		child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		child_fd := open_child_dir(w, fd, cname)
 		if child_fd < 0 {
 			continue
 		}
-		if depth < MAX_DFS_DEPTH {
-			process_dir_bulk(w, child_fd, depth + 1)
-		} else {
-			queued := false
-			sync.mutex_lock(&shared.mutex)
-			should_wake := false
-			if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) < MAX_QUEUED_FDS {
-				append(&shared.queue, Work_Item{fd = child_fd})
-				sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
-				sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
-				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
-				queued = true
-			}
-			sync.mutex_unlock(&shared.mutex)
-			if should_wake {
-				sync.cond_broadcast(&shared.cond)
-			}
-			if !queued {
-				process_dir_bulk(w, child_fd, depth + 1)
-			}
+		if depth >= MAX_DFS_DEPTH {
+			// Enforced before recursing: stack depth never exceeds MAX_DFS_DEPTH.
+			append(&w.local_queue, Work_Item{fd = child_fd})
+			continue
 		}
+		process_dir_bulk(w, child_fd, depth + 1)
 	}
 }
 
@@ -490,96 +557,87 @@ process_dir_readdir :: proc(w: ^Worker, fd: c.int, depth: int) {
 		waiting_hint := sync.atomic_load_explicit(&shared.waiting, .Relaxed)
 		queued_hint := sync.atomic_load_explicit(&shared.queued, .Relaxed)
 		if waiting_hint > 0 || (depth < MAX_DFS_DEPTH && queued_hint < shared.num_workers * 6) {
-			avail := MAX_QUEUED_FDS - sync.atomic_load_explicit(&shared.queued_fds, .Relaxed)
-			if avail > 0 {
-				spill_count := child_count - 1
-				if spill_count > avail {
-					spill_count = avail
-				}
-				for i := 0; i < spill_count; i += 1 {
-					off := w.offsets[child_start + i]
-					cname := cast(cstring)(&w.name_arena[off])
-					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-					if child_fd >= 0 {
-						append(&w.spill, Work_Item{fd = child_fd})
-					}
-				}
-				pushed := 0
-				if len(w.spill) > saved_spill {
-					should_wake := false
-					sync.mutex_lock(&shared.mutex)
-					for j := saved_spill; j < len(w.spill); j += 1 {
-						if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) >= MAX_QUEUED_FDS {
-							break
-						}
-						append(&shared.queue, w.spill[j])
-						sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
-						sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
-						pushed += 1
-					}
-					if pushed > 0 {
-						should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
-					}
-					sync.mutex_unlock(&shared.mutex)
-					if should_wake {
-						sync.cond_broadcast(&shared.cond)
-					}
-				}
-				spill_end := len(w.spill)
-				for j := saved_spill + pushed; j < spill_end; j += 1 {
-					process_dir_readdir(w, w.spill[j].fd, depth + 1)
-				}
-				for ci := child_start + spill_count; ci < children_end; ci += 1 {
-					off := w.offsets[ci]
-					cname := cast(cstring)(&w.name_arena[off])
-					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-					if child_fd < 0 {
-						continue
-					}
-					process_dir_readdir(w, child_fd, depth + 1)
-				}
-				return
+			spill_count := child_count - 1
+			if spill_count > MAX_SPILL_BATCH {
+				spill_count = MAX_SPILL_BATCH
 			}
+			opened := 0
+			consumed := 0
+			for i := 0; i < spill_count; i += 1 {
+				// Reserve the budget slot *before* openat: queued + in-flight
+				// directory FDs can then never exceed MAX_QUEUED_FDS.
+				if !reserve_queued_fd(shared) {
+					break
+				}
+				consumed += 1
+				off := w.offsets[child_start + i]
+				cname := cast(cstring)(&w.name_arena[off])
+				child_fd := open_child_dir(w, fd, cname)
+				if child_fd < 0 {
+					release_queued_fd(shared)
+					continue
+				}
+				append(&w.spill, Work_Item{fd = child_fd})
+				opened += 1
+			}
+			// Children not attempted here are handled by the direct loop below.
+			spill_count = consumed
+			if opened > 0 {
+				should_wake := false
+				sync.mutex_lock(&shared.mutex)
+				for j := saved_spill; j < len(w.spill); j += 1 {
+					append(&shared.queue, w.spill[j])
+					sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
+				}
+				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
+				sync.mutex_unlock(&shared.mutex)
+				if should_wake {
+					sync.cond_broadcast(&shared.cond)
+				}
+			}
+			for ci := child_start + spill_count; ci < children_end; ci += 1 {
+				off := w.offsets[ci]
+				cname := cast(cstring)(&w.name_arena[off])
+				child_fd := open_child_dir(w, fd, cname)
+				if child_fd < 0 {
+					continue
+				}
+				if depth >= MAX_DFS_DEPTH {
+					// Never recurse past MAX_DFS_DEPTH: the worker loop picks this
+					// child up iteratively at depth 0.
+					append(&w.local_queue, Work_Item{fd = child_fd})
+					continue
+				}
+				process_dir_readdir(w, child_fd, depth + 1)
+			}
+			return
 		}
 	}
 
 	for ci := child_start; ci < children_end; ci += 1 {
 		off := w.offsets[ci]
 		cname := cast(cstring)(&w.name_arena[off])
-		child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		child_fd := open_child_dir(w, fd, cname)
 		if child_fd < 0 {
 			continue
 		}
-		if depth < MAX_DFS_DEPTH {
-			process_dir_readdir(w, child_fd, depth + 1)
-		} else {
-			queued := false
-			should_wake := false
-			sync.mutex_lock(&shared.mutex)
-			if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) < MAX_QUEUED_FDS {
-				append(&shared.queue, Work_Item{fd = child_fd})
-				sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
-				sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
-				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
-				queued = true
-			}
-			sync.mutex_unlock(&shared.mutex)
-			if should_wake {
-				sync.cond_broadcast(&shared.cond)
-			}
-			if !queued {
-				process_dir_readdir(w, child_fd, depth + 1)
-			}
+		if depth >= MAX_DFS_DEPTH {
+			// Enforced before recursing: stack depth never exceeds MAX_DFS_DEPTH.
+			append(&w.local_queue, Work_Item{fd = child_fd})
+			continue
 		}
+		process_dir_readdir(w, child_fd, depth + 1)
 	}
 }
 
 process_path :: proc(w: ^Worker, path: cstring) {
 	fd := sys_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-	free_cstring(path)
 	if fd < 0 {
+		report_open_error(w.shared, path)
+		free_cstring(path)
 		return
 	}
+	free_cstring(path)
 	if w.shared.readdir {
 		process_dir_readdir(w, fd, 0)
 	} else {
@@ -732,7 +790,18 @@ print_json_escaped :: proc(s: string) {
 			if ch < 0x20 {
 				fmt.printf("\\u%04x", int(ch))
 			} else {
-				fmt.printf("%c", rune(ch))
+				// Bytes >= 0x80 are already UTF-8: copy the whole run of plain
+				// bytes verbatim instead of re-encoding them through %c.
+				j := i
+				for j < len(s) {
+					cj := s[j]
+					if cj < 0x20 || cj == '"' || cj == '\\' {
+						break
+					}
+					j += 1
+				}
+				fmt.print(s[i:j])
+				i = j - 1
 			}
 		}
 	}
@@ -853,12 +922,14 @@ main :: proc() {
 		sync.atomic_store_explicit(&shared.queued, 1, .Relaxed)
 	} else {
 		root_fd := sys_open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-		free_cstring(root_c)
-		if root_fd >= 0 {
+		if root_fd < 0 {
+			report_open_error(&shared, root_c)
+		} else {
 			append(&shared.queue, Work_Item{fd = root_fd})
 			sync.atomic_store_explicit(&shared.queued, 1, .Relaxed)
 			sync.atomic_store_explicit(&shared.queued_fds, 1, .Relaxed)
 		}
+		free_cstring(root_c)
 	}
 
 	workers := make([]Worker, num)
@@ -900,4 +971,9 @@ main :: proc() {
 	dedup_hardlinks(workers, &total_disk, &total_apparent)
 
 	print_result(root, total_disk, total_disk, total_apparent, files, symlinks, dirs, json, sk)
+
+	// An unreadable root (or any subtree) must not masquerade as success.
+	if sync.atomic_load_explicit(&shared.had_error, .Relaxed) != 0 {
+		os.exit(1)
+	}
 }
