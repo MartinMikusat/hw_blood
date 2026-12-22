@@ -1,0 +1,564 @@
+// Role: parallel __getdirentries64 walker and ignore-file matcher.
+// Wiring: main.odin calls run; files go to search_file on the same worker.
+package main
+
+import "base:intrinsics"
+import "core:c"
+import "core:fmt"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:thread"
+
+foreign import libsystem "system:c"
+
+@(default_calling_convention = "c")
+foreign libsystem {
+	@(link_name = "__getdirentries64")
+	getdirentries64 :: proc(fd: c.int, buf: rawptr, nbytes: c.size_t, basep: ^i64) -> c.ssize_t ---
+}
+
+VREG :: 1
+VDIR :: 2
+
+// === Section: Ignore rules (ignore_) ===
+
+Rule :: struct {
+	glob:                        string,
+	negated, dir_only, anchored: bool,
+}
+
+Ignore :: struct {
+	parent: ^Ignore,
+	base:   int, // bytes to strip from a full path to make it relative
+	rules:  [dynamic]Rule,
+}
+
+// Backtracking gitignore glob: `*`, `?`, `[...]`, `**` and `\` escapes.
+ignore_glob :: proc(p, s: string) -> bool {
+	p, s := p, s
+	for len(p) > 0 {
+		switch p[0] {
+		case '*':
+			if len(p) > 1 && p[1] == '*' {
+				if len(p) == 2 {
+					return true
+				}
+				if p[2] == '/' {
+					rest := p[3:]
+					if ignore_glob(rest, s) {
+						return true
+					}
+					for i in 0 ..< len(s) {
+						if s[i] == '/' && ignore_glob(rest, s[i + 1:]) {
+							return true
+						}
+					}
+					return false
+				}
+			}
+			for i := 0; ; i += 1 {
+				if ignore_glob(p[1:], s[i:]) {
+					return true
+				}
+				if i >= len(s) || s[i] == '/' {
+					return false
+				}
+			}
+		case '?':
+			if len(s) == 0 || s[0] == '/' {
+				return false
+			}
+		case '[':
+			if len(s) == 0 || s[0] == '/' {
+				return false
+			}
+			i := 1
+			negate := i < len(p) && (p[i] == '!' || p[i] == '^')
+			if negate {
+				i += 1
+			}
+			hit := false
+			for start := i; i < len(p) && (p[i] != ']' || i == start); i += 1 {
+				if i + 2 < len(p) && p[i + 1] == '-' && p[i + 2] != ']' {
+					hit = hit || (s[0] >= p[i] && s[0] <= p[i + 2])
+					i += 2
+				} else {
+					hit = hit || s[0] == p[i]
+				}
+			}
+			if i >= len(p) || hit == negate {
+				return false
+			}
+			p, s = p[i + 1:], s[1:]
+			continue
+		case:
+			if p[0] == '\\' && len(p) > 1 {
+				p = p[1:]
+			}
+			if len(s) == 0 || s[0] != p[0] {
+				return false
+			}
+		}
+		p, s = p[1:], s[1:]
+	}
+	return len(s) == 0
+}
+
+ignore_add_file :: proc(w: ^Worker, node: ^Ignore, dir, name: string) {
+	path := strings.concatenate({dir, "" if strings.has_suffix(dir, "/") else "/", name})
+	defer delete(path)
+	cpath := strings.clone_to_cstring(path)
+	defer delete(cpath)
+	fd := sys_open(cpath, 0)
+	if fd < 0 {
+		return
+	}
+	defer sys_close(fd)
+	data, ok := read_file(w, fd, false, false)
+	if !ok {
+		return
+	}
+	// Rules slice into text, which lives until exit.
+	text := strings.clone(string(data))
+	for line in strings.split_lines_iterator(&text) {
+		s := strings.trim_right(line, " \t\r")
+		if s == "" || s[0] == '#' {
+			continue
+		}
+		r: Rule
+		if s[0] == '!' {
+			r.negated = true
+			s = s[1:]
+		}
+		if strings.has_suffix(s, "/") {
+			r.dir_only = true
+			s = s[:len(s) - 1]
+		}
+		r.anchored = strings.index_byte(s, '/') >= 0
+		r.glob = strings.trim_prefix(s, "/")
+		append(&node.rules, r)
+	}
+}
+
+// The deepest matching level wins; within a level the last rule wins.
+ignore_match :: proc(node: ^Ignore, path, name: string, is_dir: bool) -> bool {
+	for n := node; n != nil; n = n.parent {
+		#reverse for r in n.rules {
+			if r.dir_only && !is_dir {
+				continue
+			}
+			if ignore_glob(r.glob, path[n.base:] if r.anchored else name) {
+				return !r.negated
+			}
+		}
+	}
+	return false
+}
+
+// === Section: Work queue and traversal (walk_) ===
+
+BATCH_FILES :: 32
+
+Job_Kind :: enum {
+	Dir,
+	File_Batch,
+}
+
+Job :: struct {
+	kind:   Job_Kind,
+	path:   string, // Dir
+	ignore: ^Ignore, // Dir
+	batch:  ^Dir_Batch, // File_Batch
+	chunk:  int, // File_Batch
+}
+
+File_Span :: struct {
+	off, len: int, // name span in Dir_Batch.names
+}
+
+// The files of one large directory, shared by the workers that search its chunks.
+Dir_Batch :: struct {
+	dir_prefix: string,
+	dirfd:      c.int,
+	names:      []u8, // NUL-terminated file names
+	offs:       []File_Span,
+	remaining:  int, // unfinished chunks; the last one frees the batch
+}
+
+Queue :: struct {
+	mutex:   sync.Mutex,
+	cond:    sync.Cond,
+	jobs:    [dynamic]Job,
+	pending: int, // queued plus in progress
+	// Atomic hints read without the lock.
+	queued:  int,
+	waiting: int,
+}
+
+queue: Queue
+
+walk_push :: proc(job: Job) {
+	sync.mutex_lock(&queue.mutex)
+	append(&queue.jobs, job)
+	queue.pending += 1
+	sync.atomic_store(&queue.queued, len(queue.jobs))
+	sync.mutex_unlock(&queue.mutex)
+	sync.cond_signal(&queue.cond)
+}
+
+// Keeps work local unless other workers may starve.
+walk_add :: proc(w: ^Worker, job: Job) {
+	n := w.cfg.threads
+	if n > 1 && (sync.atomic_load(&queue.waiting) > 0 || sync.atomic_load(&queue.queued) < n * 8) {
+		walk_push(job)
+	} else {
+		append(&w.stack, job)
+	}
+}
+
+walk_drain :: proc(w: ^Worker) {
+	job: Job
+	for {
+		sync.mutex_lock(&queue.mutex)
+		for len(queue.jobs) == 0 && queue.pending > 0 {
+			sync.atomic_add(&queue.waiting, 1)
+			sync.cond_wait(&queue.cond, &queue.mutex)
+			sync.atomic_sub(&queue.waiting, 1)
+		}
+		if len(queue.jobs) == 0 {
+			sync.mutex_unlock(&queue.mutex)
+			break
+		}
+		job = pop(&queue.jobs)
+		sync.atomic_store(&queue.queued, len(queue.jobs))
+		sync.mutex_unlock(&queue.mutex)
+
+		// The shared job stays pending until its local subtree is done.
+		for {
+			switch job.kind {
+			case .Dir:
+				walk_dir(w, job)
+				delete(job.path)
+			case .File_Batch:
+				walk_batch(w, job.batch, job.chunk)
+			}
+			if len(w.stack) == 0 {
+				break
+			}
+			// Donate the shallowest half of the stack to idle workers.
+			if len(w.stack) > 1 && sync.atomic_load(&queue.waiting) > 0 && sync.atomic_load(&queue.queued) == 0 {
+				half := len(w.stack) / 2
+				for _ in 0 ..< half {
+					walk_push(w.stack[0])
+					ordered_remove(&w.stack, 0)
+				}
+			}
+			job = pop(&w.stack)
+		}
+
+		sync.mutex_lock(&queue.mutex)
+		queue.pending -= 1
+		done := queue.pending == 0
+		sync.mutex_unlock(&queue.mutex)
+		if done {
+			sync.cond_broadcast(&queue.cond)
+		}
+	}
+	flush_output(w)
+}
+
+Entry :: struct {
+	off, len: int, // name span in Worker.names
+	kind:     u32,
+}
+
+clone_nul :: proc(s: string) -> string {
+	buf := make([]u8, len(s) + 1)
+	copy(buf[:len(s)], s)
+	buf[len(s)] = 0
+	return string(buf[:len(s)])
+}
+
+walk_batch :: proc(w: ^Worker, batch: ^Dir_Batch, chunk: int) {
+	lo := chunk * BATCH_FILES
+	hi := min(lo + BATCH_FILES, len(batch.offs))
+	clear(&w.path)
+	append(&w.path, batch.dir_prefix)
+	base := len(w.path)
+	for span in batch.offs[lo:hi] {
+		resize(&w.path, base)
+		append(&w.path, string(batch.names[span.off:][:span.len]))
+		append(&w.path, 0)
+		path := string(w.path[:len(w.path) - 1])
+		search_file_at(w, batch.dirfd, cstring(raw_data(w.path[base:])), path, true)
+	}
+	if sync.atomic_sub(&batch.remaining, 1) == 1 {
+		sys_close(batch.dirfd)
+		delete(batch.dir_prefix)
+		delete(batch.names)
+		delete(batch.offs)
+		free(batch)
+	}
+}
+
+// Takes ownership of dirfd and of the files in w.entries (more than BATCH_FILES).
+// Publishes every chunk but the first, which runs on this worker.
+walk_split :: proc(w: ^Worker, dirfd: c.int, dir_prefix: string) {
+	batch := new(Dir_Batch)
+	batch.dir_prefix = strings.clone(dir_prefix)
+	batch.dirfd = dirfd
+	batch.offs = make([]File_Span, len(w.entries))
+	size := 0
+	for e in w.entries {
+		size += e.len + 1
+	}
+	batch.names = make([]u8, size) // zeroed, so every name is terminated
+	off := 0
+	for e, i in w.entries {
+		copy(batch.names[off:], w.names[e.off:][:e.len])
+		batch.offs[i] = {off, e.len}
+		off += e.len + 1
+	}
+	chunks := (len(w.entries) + BATCH_FILES - 1) / BATCH_FILES
+	batch.remaining = chunks
+
+	sync.mutex_lock(&queue.mutex)
+	// Reversed, so the LIFO queue hands chunks out in directory order.
+	for chunk := chunks - 1; chunk >= 1; chunk -= 1 {
+		append(&queue.jobs, Job{kind = .File_Batch, batch = batch, chunk = chunk})
+	}
+	queue.pending += chunks - 1
+	sync.atomic_store(&queue.queued, len(queue.jobs))
+	sync.mutex_unlock(&queue.mutex)
+	sync.cond_broadcast(&queue.cond)
+
+	walk_batch(w, batch, 0)
+}
+
+walk_dir :: proc(w: ^Worker, job: Job) {
+	cfg := w.cfg
+	// Job paths are NUL-terminated.
+	fd := sys_open(cstring(raw_data(job.path)), O_DIRECTORY)
+	if fd < 0 {
+		fmt.eprintfln("ogrep: %s: cannot open directory", job.path)
+		sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
+		return
+	}
+
+	// Collect the whole directory first: ignore files apply to all siblings.
+	clear(&w.names)
+	clear(&w.entries)
+	seen_git, seen_gitignore, seen_ignore, seen_rgignore: bool
+	base_dir: i64 = 0
+	for {
+		n := int(getdirentries64(fd, &w.bulk[0], c.size_t(len(w.bulk)), &base_dir))
+		if n < 0 {
+			sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
+			break
+		}
+		if n == 0 {
+			break
+		}
+		block := w.bulk[:]
+		off := 0
+		for off + 21 <= n {
+			reclen := int(intrinsics.unaligned_load((^u16)(&block[off + 16])))
+			if reclen < 21 {
+				break
+			}
+			rec_end := off + reclen
+			if rec_end > n {
+				break
+			}
+			namlen := int(intrinsics.unaligned_load((^u16)(&block[off + 18])))
+			dtype := block[off + 20]
+			name_off := off + 21
+			off = rec_end
+			if namlen == 0 || name_off + namlen >= rec_end || block[name_off + namlen] != 0 {
+				continue
+			}
+			name := string(block[name_off : name_off + namlen])
+			if name == "." || name == ".." {
+				continue
+			}
+			kind: u32 = 0
+			switch dtype {
+			case 8: // DT_REG
+				kind = VREG
+			case 4: // DT_DIR
+				kind = VDIR
+			case 0: // DT_UNKNOWN fallback
+				st: posix.stat_t
+				if posix.fstatat(posix.FD(fd), cstring(&block[name_off]), &st, {.SYMLINK_NOFOLLOW}) == .OK {
+					if posix.S_ISREG(st.st_mode) {
+						kind = VREG
+					} else if posix.S_ISDIR(st.st_mode) {
+						kind = VDIR
+					}
+				}
+			}
+
+			switch name {
+			case ".git": seen_git = true
+			case ".gitignore": seen_gitignore = true
+			case ".ignore": seen_ignore = true
+			case ".rgignore": seen_rgignore = true
+			}
+			if (kind == VREG || kind == VDIR) && (cfg.hidden || name[0] != '.') {
+				append(&w.entries, Entry{len(w.names), len(name), kind})
+				append(&w.names, name)
+			}
+		}
+	}
+
+	slash := "" if strings.has_suffix(job.path, "/") else "/"
+	ignore := job.ignore
+	if !cfg.no_ignore && (seen_git || seen_gitignore || seen_ignore || seen_rgignore) {
+		node := new(Ignore)
+		node.parent = ignore
+		node.base = len(job.path) + len(slash)
+		// Lowest precedence first.
+		if seen_git {
+			ignore_add_file(w, node, job.path, ".git/info/exclude")
+		}
+		if seen_gitignore {
+			ignore_add_file(w, node, job.path, ".gitignore")
+		}
+		if seen_ignore {
+			ignore_add_file(w, node, job.path, ".ignore")
+		}
+		if seen_rgignore {
+			ignore_add_file(w, node, job.path, ".rgignore")
+		}
+		ignore = node
+	}
+
+	clear(&w.path)
+	append(&w.path, job.path)
+	append(&w.path, slash)
+	base := len(w.path)
+	// Publish subdirectories before searching any file, so discovery never stalls.
+	// Files to search are compacted to the front of w.entries.
+	files := 0
+	for e in w.entries {
+		name := string(w.names[e.off:][:e.len])
+		resize(&w.path, base)
+		append(&w.path, name)
+		append(&w.path, 0)
+		path := string(w.path[:len(w.path) - 1])
+		is_dir := e.kind == VDIR
+		if ignore != nil && ignore_match(ignore, path, name, is_dir) {
+			continue
+		}
+		if is_dir {
+			walk_add(w, {kind = .Dir, path = clone_nul(path), ignore = ignore})
+		} else if cfg.list_files {
+			w.found = true
+			emit_path(w, path)
+			if len(w.out) >= FLUSH_AT {
+				flush_output(w)
+			}
+		} else {
+			w.entries[files] = e
+			files += 1
+		}
+	}
+	resize(&w.entries, files)
+
+	if cfg.threads > 1 && files > BATCH_FILES {
+		walk_split(w, fd, string(w.path[:base]))
+		return
+	}
+	for e in w.entries {
+		resize(&w.path, base)
+		append(&w.path, string(w.names[e.off:][:e.len]))
+		append(&w.path, 0)
+		path := string(w.path[:len(w.path) - 1])
+		search_file_at(w, fd, cstring(raw_data(w.path[base:])), path, true)
+	}
+	sys_close(fd)
+}
+
+walk_thread :: proc(t: ^thread.Thread) {
+	walk_drain((^Worker)(t.data))
+}
+
+// Returns the process exit code.
+run :: proc(cfg: ^Config, paths: []string, force_name, force_no_name: bool) -> int {
+	// Batched directories stay open until their last chunk is searched.
+	limit: posix.rlimit
+	if posix.getrlimit(.NOFILE, &limit) == .OK {
+		target := min(limit.rlim_max, posix.rlim_t(16384))
+		if limit.rlim_cur < target {
+			limit.rlim_cur = target
+			_ = posix.setrlimit(.NOFILE, &limit)
+		}
+	}
+
+	files: [dynamic]string
+	failed := false
+	dirs := 0
+	for p in paths {
+		cpath := strings.clone_to_cstring(p)
+		if fd := sys_open(cpath, O_DIRECTORY); fd >= 0 {
+			sys_close(fd)
+			walk_push({kind = .Dir, path = clone_nul(p)})
+			dirs += 1
+		} else if file := sys_open(cpath, 0); file >= 0 {
+			sys_close(file)
+			append(&files, p)
+		} else {
+			fmt.eprintfln("ogrep: %s: No such file or directory", p)
+			failed = true
+		}
+	}
+	cfg.with_filename = !force_no_name && (force_name || dirs > 0 || len(paths) > 1)
+	if dirs == 0 {
+		cfg.threads = 1
+	}
+
+	workers := make([]Worker, cfg.threads)
+	for &w in workers {
+		if !worker_init(&w, cfg) {
+			fmt.eprintfln("ogrep: invalid pattern: %s", cfg.pattern)
+			return 2
+		}
+	}
+
+	main_worker := &workers[0]
+	for p in files {
+		if cfg.list_files {
+			main_worker.found = true
+			emit_path(main_worker, p)
+		} else {
+			// The view keeps the NUL terminator that search_file needs.
+			search_file(main_worker, clone_nul(p), false)
+		}
+	}
+	flush_output(main_worker)
+
+	threads := make([]^thread.Thread, cfg.threads - 1)
+	for &t, i in threads {
+		t = thread.create(walk_thread)
+		t.data = &workers[i + 1]
+		thread.start(t)
+	}
+	walk_drain(main_worker)
+	for t in threads {
+		thread.join(t)
+		thread.destroy(t)
+	}
+
+	found := false
+	for &w in workers {
+		found = found || w.found
+		if !cfg.list_files {
+			matcher_destroy(&w.matcher)
+		}
+	}
+	if failed || sync.atomic_load_explicit(&g_io_error, .Relaxed) != 0 {
+		return 2
+	}
+	return 0 if found || cfg.list_files else 1
+}
