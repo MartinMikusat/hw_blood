@@ -28,17 +28,43 @@ foreign libc {
 	sysctlbyname :: proc(name: cstring, oldp: rawptr, oldlenp: ^c.size_t, newp: rawptr, newlen: c.size_t) -> c.int ---
 }
 
+Z_Stream :: struct {
+	next_in:   [^]u8,
+	avail_in:  c.uint,
+	total_in:  c.ulong,
+	next_out:  [^]u8,
+	avail_out: c.uint,
+	total_out: c.ulong,
+	msg:       cstring,
+	state:     rawptr,
+	zalloc:    rawptr,
+	zfree:     rawptr,
+	opaque:    rawptr,
+	data_type: c.int,
+	adler:     c.ulong,
+	reserved:  c.ulong,
+}
+
+#assert(size_of(Z_Stream) == 112)
+
 @(default_calling_convention = "c")
 foreign zlib {
-	gzopen :: proc(path: cstring, mode: cstring) -> rawptr ---
-	gzbuffer :: proc(file: rawptr, size: c.uint) -> c.int ---
-	gzread :: proc(file: rawptr, buf: rawptr, len: c.uint) -> c.int ---
-	gzclose :: proc(file: rawptr) -> c.int ---
+	zlibVersion :: proc() -> cstring ---
+	inflateInit2_ :: proc(strm: ^Z_Stream, windowBits: c.int, version: cstring, stream_size: c.int) -> c.int ---
+	inflate :: proc(strm: ^Z_Stream, flush: c.int) -> c.int ---
+	inflateReset :: proc(strm: ^Z_Stream) -> c.int ---
+	inflateEnd :: proc(strm: ^Z_Stream) -> c.int ---
 }
 
 O_DIRECTORY :: c.int(0x00100000)
 AT_FDCWD :: c.int(-2)
-CHUNK :: 256 * 1024
+OUT_CHUNK :: 128 * 1024
+Z_NO_FLUSH :: c.int(0)
+Z_OK :: c.int(0)
+Z_STREAM_END :: c.int(1)
+Z_BUF_ERROR :: c.int(-5)
+// 15-bit window + gzip header detection (zlib auto-detects gzip vs zlib).
+GZIP_WINDOW_BITS :: c.int(15 + 16)
 FLUSH_AT :: 60000
 HEAD :: 65536
 BULK :: 16384
@@ -207,14 +233,10 @@ search_file_at :: proc(w: ^Worker, dirfd: c.int, name: cstring, path: string, re
 
 	if cfg.search_zip {
 		magic: [2]u8
-		if strings.has_suffix(path, ".gz") {
-			search_gzip(w, path, prefix)
-			return
-		}
 		// pread leaves the file offset alone, so no reopen is needed.
 		got := posix.pread(posix.FD(fd), raw_data(magic[:]), 2, 0)
 		if got == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-			search_gzip(w, path, prefix)
+			search_gzip(w, fd, path, prefix)
 			return
 		}
 	}
@@ -241,35 +263,112 @@ search_file_at :: proc(w: ^Worker, dirfd: c.int, name: cstring, path: string, re
 	}
 }
 
-search_gzip :: proc(w: ^Worker, path, prefix: string) {
+// Streams gzip from the already-opened fd directly into w.data via zlib
+// inflate, avoiding gzopen's reopen and double-buffered copy.
+search_gzip :: proc(w: ^Worker, fd: c.int, path, prefix: string) {
 	cfg := w.cfg
-	gz := gzopen(cstring(raw_data(path)), "rb")
-	if gz == nil {
+	in_buf := make([]u8, 64 * 1024)
+	defer delete(in_buf)
+
+	strm: Z_Stream
+	if inflateInit2_(&strm, GZIP_WINDOW_BITS, zlibVersion(), c.int(size_of(Z_Stream))) != Z_OK {
+		fmt.eprintfln("ogrep: %s: gzip init error", path)
+		sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
 		return
 	}
-	defer gzclose(gz)
-	gzbuffer(gz, CHUNK)
+	defer inflateEnd(&strm)
+
+	defer if cap(w.data) > 2 * 1024 * 1024 {
+		delete(w.data)
+		w.data = {}
+	}
 
 	total, carry := 0, 0
 	first := true
+	eof := false
+	done := false
+	io_error := false
+	in_off, in_len := 0, 0
 	for {
-		non_zero_resize(&w.data, carry + CHUNK)
-		n := int(gzread(gz, &w.data[carry], CHUNK))
-		if n < 0 {
-			fmt.eprintfln("ogrep: %s: gzip read error", path)
-			sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
+		if in_off == in_len && !eof {
+			got := sys_read(fd, raw_data(in_buf), c.size_t(len(in_buf)))
+			if got < 0 {
+				io_error = true
+				break
+			}
+			in_off = 0
+			in_len = got
+			if got == 0 {
+				eof = true
+			}
+		}
+
+		prev := in_off
+		non_zero_resize(&w.data, carry + OUT_CHUNK)
+		strm.next_in = raw_data(in_buf[in_off:in_len])
+		strm.avail_in = c.uint(in_len - in_off)
+		strm.next_out = raw_data(w.data[carry:])
+		strm.avail_out = c.uint(OUT_CHUNK)
+		ret := inflate(&strm, Z_NO_FLUSH)
+		in_off = in_len - int(strm.avail_in)
+		produced := OUT_CHUNK - int(strm.avail_out)
+
+		if ret == Z_STREAM_END {
+			if strm.avail_in == 0 && !eof {
+				// Probe for a concatenated gzip member.
+				next := sys_read(fd, raw_data(in_buf), c.size_t(len(in_buf)))
+				if next < 0 {
+					io_error = true
+					break
+				}
+				in_off = 0
+				in_len = next
+				if next == 0 {
+					eof = true
+				}
+			}
+			if eof && strm.avail_in == 0 && in_off == in_len {
+				done = true
+			} else if inflateReset(&strm) != Z_OK {
+				io_error = true
+				break
+			}
+		} else if ret != Z_OK && ret != Z_BUF_ERROR {
+			io_error = true
+			break
+		} else if produced == 0 && in_off == in_len {
+			if eof {
+				// Truncated stream: EOF with no output and no stream end.
+				io_error = true
+				break
+			}
+		} else if produced == 0 && in_off == prev {
+			// Corrupt stream: inflate made no progress with input buffered.
+			io_error = true
 			break
 		}
-		used := carry + n
+
+		used := carry + produced
 		if used == 0 {
-			break
+			if done {
+				break
+			}
+			continue
 		}
-		if first && !cfg.text && is_binary(w.data[:min(used, 8192)]) {
-			return
+		if first {
+			if !cfg.text && !done && used < 8192 {
+				// Gather enough decompressed bytes before the binary check.
+				carry = used
+				continue
+			}
+			if !cfg.text && is_binary(w.data[:min(used, 8192)]) {
+				return
+			}
+			first = false
 		}
-		first = false
+
 		end := used
-		if n > 0 {
+		if !done {
 			for end > 0 && w.data[end - 1] != '\n' {
 				end -= 1
 			}
@@ -281,13 +380,17 @@ search_gzip :: proc(w: ^Worker, path, prefix: string) {
 		if carry > 0 && end > 0 {
 			copy(w.data[:carry], w.data[end:used])
 		}
-		if n == 0 || (cfg.files_only && total > 0) {
+		if done || (cfg.files_only && total > 0) {
 			break
 		}
 		// Mid-file flush only when no other worker can interleave.
 		if cfg.threads == 1 && len(w.out) >= FLUSH_AT {
 			flush_output(w)
 		}
+	}
+	if io_error {
+		fmt.eprintfln("ogrep: %s: gzip read error", path)
+		sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
 	}
 	if total > 0 {
 		w.found = true
