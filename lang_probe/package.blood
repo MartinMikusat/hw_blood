@@ -1,0 +1,5 @@
+Package {
+    name: "lang_probe"
+    version: "0.1.0"
+    entry: "lang_probe.main"
+}

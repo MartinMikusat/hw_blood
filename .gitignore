@@ -1,0 +1,10 @@
+references/
+testdata/
+bin/
+hello/hello
+*.dSYM/
+.DS_Store
+.commandcode/
+.opencode/
+.muse/
+.vibe/
