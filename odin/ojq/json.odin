@@ -93,8 +93,9 @@ skip_ws :: #force_inline proc(d: []u8, i: int) -> int {
 }
 
 // d[i] must be '"'. plain is cleared when the string needs re-encoding on output.
-skip_string :: proc(d: []u8, i: int, plain: ^bool) -> (int, bool) {
-	if i >= len(d) || d[i] != '"' {
+skip_string :: proc(d: []u8, i: int, plain: ^bool) -> (int, bool) #no_bounds_check {
+	p := raw_data(d)
+	if i >= len(d) || p[i] != '"' {
 		return i, false
 	}
 	j := i + 1
@@ -111,14 +112,14 @@ skip_string :: proc(d: []u8, i: int, plain: ^bool) -> (int, bool) {
 				simd.bit_or(simd.lanes_eq(v, v_quote), simd.lanes_eq(v, v_slash)),
 				simd.bit_or(simd.lanes_eq(simd.bit_and(v, v_top), v_zero), simd.lanes_eq(v, v_del)),
 			)
-			m := transmute([2]u64le)special
-			lo, hi := u64(m[0]), u64(m[1])
+			w := transmute(#simd[2]u64)special
+			lo, hi := simd.extract(w, 0), simd.extract(w, 1)
 			if lo != 0 {
-				j += int(intrinsics.count_trailing_zeros(lo)) / 8
+				j += int(intrinsics.count_trailing_zeros(lo) >> 3)
 				break
 			}
 			if hi != 0 {
-				j += 8 + int(intrinsics.count_trailing_zeros(hi)) / 8
+				j += 8 + int(intrinsics.count_trailing_zeros(hi) >> 3)
 				break
 			}
 			j += 16
@@ -126,7 +127,7 @@ skip_string :: proc(d: []u8, i: int, plain: ^bool) -> (int, bool) {
 		if j >= len(d) {
 			break
 		}
-		c := d[j]
+		c := p[j]
 		if c == '"' {
 			return j + 1, true
 		}
@@ -135,7 +136,7 @@ skip_string :: proc(d: []u8, i: int, plain: ^bool) -> (int, bool) {
 			if j + 1 >= len(d) {
 				return j, false
 			}
-			switch d[j + 1] {
+			switch p[j + 1] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 				j += 2
 			case 'u':
@@ -558,7 +559,7 @@ write_value :: proc(v: Value, pretty: bool, level := 0) {
 		put("]")
 	case .Object:
 		put("{")
-		for m, i in fields(v) {
+		for &m, i in fields(v) {
 			if i > 0 {
 				put(",")
 			}

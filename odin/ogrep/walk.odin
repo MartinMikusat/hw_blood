@@ -16,6 +16,7 @@ foreign import libsystem "system:c"
 foreign libsystem {
 	@(link_name = "__getdirentries64")
 	getdirentries64 :: proc(fd: c.int, buf: rawptr, nbytes: c.size_t, basep: ^i64) -> c.ssize_t ---
+	pthread_set_qos_class_self_np :: proc(qos_class: c.uint, relative_priority: c.int) -> c.int ---
 }
 
 VREG :: 1
@@ -158,7 +159,7 @@ ignore_match :: proc(node: ^Ignore, path, name: string, is_dir: bool) -> bool {
 
 // === Section: Work queue and traversal (walk_) ===
 
-BATCH_FILES :: 32
+BATCH_FILES :: 16
 
 Job_Kind :: enum {
 	Dir,
@@ -186,14 +187,16 @@ Dir_Batch :: struct {
 	remaining:  int, // unfinished chunks; the last one frees the batch
 }
 
-Queue :: struct {
+Queue :: struct #align(128) {
 	mutex:   sync.Mutex,
 	cond:    sync.Cond,
 	jobs:    [dynamic]Job,
 	pending: int, // queued plus in progress
-	// Atomic hints read without the lock.
+	_pad0:   [128]u8,
+	// Atomic hints read without the lock, on their own cache line.
 	queued:  int,
 	waiting: int,
+	_pad1:   [128]u8,
 }
 
 queue: Queue
@@ -203,14 +206,17 @@ walk_push :: proc(job: Job) {
 	append(&queue.jobs, job)
 	queue.pending += 1
 	sync.atomic_store(&queue.queued, len(queue.jobs))
+	should_wake := sync.atomic_load_explicit(&queue.waiting, .Relaxed) > 0
 	sync.mutex_unlock(&queue.mutex)
-	sync.cond_signal(&queue.cond)
+	if should_wake {
+		sync.cond_signal(&queue.cond)
+	}
 }
 
 // Keeps work local unless other workers may starve.
 walk_add :: proc(w: ^Worker, job: Job) {
 	n := w.cfg.threads
-	if n > 1 && (sync.atomic_load(&queue.waiting) > 0 || sync.atomic_load(&queue.queued) < n * 8) {
+	if n > 1 && (sync.atomic_load_explicit(&queue.waiting, .Relaxed) > 0 || sync.atomic_load_explicit(&queue.queued, .Relaxed) < n * 4) {
 		walk_push(job)
 	} else {
 		append(&w.stack, job)
@@ -218,6 +224,10 @@ walk_add :: proc(w: ^Worker, job: Job) {
 }
 
 walk_drain :: proc(w: ^Worker) {
+	if w.cfg.threads > 1 {
+		// QOS_CLASS_USER_INITIATED: keep workers on performance cores.
+		pthread_set_qos_class_self_np(0x19, 0)
+	}
 	job: Job
 	for {
 		sync.mutex_lock(&queue.mutex)
@@ -247,11 +257,21 @@ walk_drain :: proc(w: ^Worker) {
 				break
 			}
 			// Donate the shallowest half of the stack to idle workers.
-			if len(w.stack) > 1 && sync.atomic_load(&queue.waiting) > 0 && sync.atomic_load(&queue.queued) == 0 {
+			if len(w.stack) > 1 && sync.atomic_load_explicit(&queue.waiting, .Relaxed) > 0 && sync.atomic_load_explicit(&queue.queued, .Relaxed) == 0 {
 				half := len(w.stack) / 2
-				for _ in 0 ..< half {
-					walk_push(w.stack[0])
-					ordered_remove(&w.stack, 0)
+				sync.mutex_lock(&queue.mutex)
+				for donated in w.stack[:half] {
+					append(&queue.jobs, donated)
+				}
+				queue.pending += half
+				sync.atomic_store(&queue.queued, len(queue.jobs))
+				should_wake := sync.atomic_load_explicit(&queue.waiting, .Relaxed) > 0
+				sync.mutex_unlock(&queue.mutex)
+				rem := len(w.stack) - half
+				copy(w.stack[:rem], w.stack[half:])
+				non_zero_resize(&w.stack, rem)
+				if should_wake {
+					sync.cond_broadcast(&queue.cond)
 				}
 			}
 			job = pop(&w.stack)
@@ -260,8 +280,9 @@ walk_drain :: proc(w: ^Worker) {
 		sync.mutex_lock(&queue.mutex)
 		queue.pending -= 1
 		done := queue.pending == 0
+		should_wake := done && sync.atomic_load_explicit(&queue.waiting, .Relaxed) > 0
 		sync.mutex_unlock(&queue.mutex)
-		if done {
+		if should_wake {
 			sync.cond_broadcast(&queue.cond)
 		}
 	}
@@ -330,8 +351,11 @@ walk_split :: proc(w: ^Worker, dirfd: c.int, dir_prefix: string) {
 	}
 	queue.pending += chunks - 1
 	sync.atomic_store(&queue.queued, len(queue.jobs))
+	should_wake := sync.atomic_load_explicit(&queue.waiting, .Relaxed) > 0
 	sync.mutex_unlock(&queue.mutex)
-	sync.cond_broadcast(&queue.cond)
+	if should_wake {
+		sync.cond_broadcast(&queue.cond)
+	}
 
 	walk_batch(w, batch, 0)
 }

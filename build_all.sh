@@ -3,7 +3,31 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$ROOT/bin"
 
-MODE="${1:-speed}"
+COMPILER="${ODIN_COMPILER:-asgard}"
+MODE="speed"
+TOOLS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --compiler)
+            COMPILER="$2"
+            shift 2
+            ;;
+        --compiler=*)
+            COMPILER="${1#*=}"
+            shift
+            ;;
+        debug|speed)
+            MODE="$1"
+            shift
+            ;;
+        *)
+            TOOLS+=("$1")
+            shift
+            ;;
+    esac
+done
+
 if [[ "$MODE" == "debug" ]]; then
     FLAGS=(-debug)
 else
@@ -17,13 +41,26 @@ build_one() {
         echo "[skip] $name (no main.odin)"
         return 0
     fi
-    echo "[build] $name (${FLAGS[*]})"
-    hw-odin build "$dir" -out:"$ROOT/bin/$name" "${FLAGS[@]}"
+    echo "[build] $name (compiler=$COMPILER flags=${FLAGS[*]})"
+    case "$COMPILER" in
+        asgard)
+            hw-odin build "$dir" -out:"$ROOT/bin/$name" "${FLAGS[@]}"
+            ;;
+        asgard-head)
+            /Users/martin/projects/hw_asgard/build/asgard-odin build "$dir" -out:"$ROOT/bin/$name" "${FLAGS[@]}"
+            ;;
+        llvm|upstream)
+            HW_ODIN_COMPILER=upstream hw-odin build "$dir" -out:"$ROOT/bin/$name" "${FLAGS[@]}"
+            ;;
+        *)
+            echo "Unknown compiler: $COMPILER (expected: asgard, asgard-head, llvm)" >&2
+            exit 2
+            ;;
+    esac
 }
 
-if [[ $# -ge 2 ]]; then
-    shift
-    for t in "$@"; do
+if [[ ${#TOOLS[@]} -gt 0 ]]; then
+    for t in "${TOOLS[@]}"; do
         build_one "$t"
     done
 else

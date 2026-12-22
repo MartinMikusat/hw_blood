@@ -14,15 +14,27 @@ foreign import libc "system:c"
 
 @(default_calling_convention="c")
 foreign libc {
-	open :: proc(path: cstring, oflag: c.int, #c_vararg mode: ..c.int) -> c.int ---
-	openat :: proc(dirfd: c.int, path: cstring, oflag: c.int, #c_vararg mode: ..c.int) -> c.int ---
-	close :: proc(fd: c.int) -> c.int ---
+	@(link_name = "close")
+	sys_close :: proc(fd: c.int) -> c.int ---
 	getattrlistbulk :: proc(dirfd: c.int, alist: ^Attrlist, buf: rawptr, bufsize: c.size_t, options: u64) -> c.int ---
-	sysconf :: proc(name: c.int) -> c.long ---
+	@(link_name = "sysconf")
+	sys_sysconf :: proc(name: c.int) -> c.long ---
+	@(link_name = "pthread_set_qos_class_self_np")
+	pthread_set_qos_class_self_np :: proc(qos_class: c.uint, relative_priority: c.int) -> c.int ---
 	malloc :: proc(size: c.size_t) -> rawptr ---
 	free :: proc(ptr: rawptr) ---
 	strlen :: proc(s: cstring) -> c.size_t ---
 }
+
+sys_open :: #force_inline proc(path: cstring, oflag: c.int) -> c.int {
+	return c.int(posix.open(path, transmute(posix.O_Flags)oflag))
+}
+
+sys_openat :: #force_inline proc(dirfd: c.int, path: cstring, oflag: c.int) -> c.int {
+	return c.int(posix.openat(posix.FD(dirfd), path, transmute(posix.O_Flags)oflag))
+}
+
+QOS_CLASS_USER_INITIATED :: c.uint(0x19)
 
 ATTR_BIT_MAP_COUNT :: 5
 ATTR_CMN_NAME :: u32(0x0000_0001)
@@ -90,16 +102,18 @@ Shared :: struct {
 	cond:        sync.Cond,
 	queue:       [dynamic]Work_Item,
 	active:      int,
+	_pad0:       [128]u8,
 	waiting:     int,
 	queued:      int,
 	queued_fds:  int,
+	_pad1:       [128]u8,
 	num_workers: int,
 	readdir:     bool,
 	stat_dirs:   bool,
 	json:        bool,
 }
 
-Worker :: struct {
+Worker :: struct #align(128) {
 	shared:     ^Shared,
 	buf:        []u8,
 	disk:       i64,
@@ -111,6 +125,8 @@ Worker :: struct {
 	children:   [dynamic]cstring,
 	name_arena: [dynamic]u8,
 	offsets:    [dynamic]int,
+	spill:      [dynamic]Work_Item,
+	local_queue: [dynamic]Work_Item,
 }
 
 dup_cstring :: proc(s: string) -> cstring {
@@ -144,7 +160,7 @@ MAX_QUEUED_FDS :: 1024
 MAX_DFS_DEPTH :: 64
 
 process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
-	defer close(fd)
+	defer sys_close(fd)
 
 	fileattr := ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE
 	if w.shared.json {
@@ -158,9 +174,11 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 
 	saved_arena := len(w.name_arena)
 	child_start := len(w.offsets)
+	saved_spill := len(w.spill)
 	defer {
 		resize(&w.name_arena, saved_arena)
 		resize(&w.offsets, child_start)
+		resize(&w.spill, saved_spill)
 	}
 
 	for {
@@ -312,50 +330,53 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 	children_end := len(w.offsets)
 	child_count := children_end - child_start
 
-	if child_count > 1 && depth < MAX_DFS_DEPTH {
+	if child_count > 1 {
 		waiting_hint := sync.atomic_load_explicit(&shared.waiting, .Relaxed)
 		queued_hint := sync.atomic_load_explicit(&shared.queued, .Relaxed)
-		if waiting_hint > 0 || queued_hint < shared.num_workers * 8 {
+		if waiting_hint > 0 || (depth < MAX_DFS_DEPTH && queued_hint < shared.num_workers * 6) {
 			avail := MAX_QUEUED_FDS - sync.atomic_load_explicit(&shared.queued_fds, .Relaxed)
 			if avail > 0 {
 				spill_count := child_count - 1
 				if spill_count > avail {
 					spill_count = avail
 				}
-				spill := make([dynamic]c.int)
-				defer delete(spill)
 				for i := 0; i < spill_count; i += 1 {
 					off := w.offsets[child_start + i]
 					cname := cast(cstring)(&w.name_arena[off])
-					child_fd := openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 					if child_fd >= 0 {
-						append(&spill, child_fd)
+						append(&w.spill, Work_Item{fd = child_fd})
 					}
 				}
 				pushed := 0
-				if len(spill) > 0 {
+				if len(w.spill) > saved_spill {
+					should_wake := false
 					sync.mutex_lock(&shared.mutex)
-					for child_fd in spill {
+					for j := saved_spill; j < len(w.spill); j += 1 {
 						if sync.atomic_load_explicit(&shared.queued_fds, .Relaxed) >= MAX_QUEUED_FDS {
 							break
 						}
-						append(&shared.queue, Work_Item{fd = child_fd})
+						append(&shared.queue, w.spill[j])
 						sync.atomic_add_explicit(&shared.queued, 1, .Relaxed)
 						sync.atomic_add_explicit(&shared.queued_fds, 1, .Relaxed)
 						pushed += 1
 					}
 					if pushed > 0 {
-						sync.cond_broadcast(&shared.cond)
+						should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
 					}
 					sync.mutex_unlock(&shared.mutex)
+					if should_wake {
+						sync.cond_broadcast(&shared.cond)
+					}
 				}
-				for j := pushed; j < len(spill); j += 1 {
-					process_dir_bulk(w, spill[j], depth + 1)
+				spill_end := len(w.spill)
+				for j := saved_spill + pushed; j < spill_end; j += 1 {
+					process_dir_bulk(w, w.spill[j].fd, depth + 1)
 				}
 				for ci := child_start + spill_count; ci < children_end; ci += 1 {
 					off := w.offsets[ci]
 					cname := cast(cstring)(&w.name_arena[off])
-					child_fd := openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+					child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 					if child_fd < 0 {
 						continue
 					}
@@ -369,7 +390,7 @@ process_dir_bulk :: proc(w: ^Worker, fd: c.int, depth: int) {
 	for ci := child_start; ci < children_end; ci += 1 {
 		off := w.offsets[ci]
 		cname := cast(cstring)(&w.name_arena[off])
-		child_fd := openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		child_fd := sys_openat(fd, cname, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		if child_fd < 0 {
 			continue
 		}
@@ -458,7 +479,7 @@ process_dir_readdir :: proc(w: ^Worker, path: cstring, children: ^[dynamic]cstri
 
 process_path :: proc(w: ^Worker, path: cstring) {
 	if !w.shared.readdir {
-		fd := open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		fd := sys_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		free_cstring(path)
 		if fd >= 0 {
 			process_dir_bulk(w, fd, 0)
@@ -483,32 +504,49 @@ process_path :: proc(w: ^Worker, path: cstring) {
 }
 
 worker_run :: proc(w: ^Worker) {
+	_ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
 	shared := w.shared
 	for {
 		item: Work_Item
 		done := false
 
-		sync.mutex_lock(&shared.mutex)
-		for {
-			if len(shared.queue) > 0 {
-				item = pop(&shared.queue)
-				sync.atomic_sub_explicit(&shared.queued, 1, .Relaxed)
-				if item.fd >= 0 {
-					sync.atomic_sub_explicit(&shared.queued_fds, 1, .Relaxed)
+		if len(w.local_queue) > 0 {
+			item = pop(&w.local_queue)
+		} else {
+			sync.mutex_lock(&shared.mutex)
+			for {
+				if len(shared.queue) > 0 {
+					batch := 1
+					if len(shared.queue) > shared.num_workers {
+						batch = 4
+					}
+					item = pop(&shared.queue)
+					sync.atomic_sub_explicit(&shared.queued, 1, .Relaxed)
+					if item.fd >= 0 {
+						sync.atomic_sub_explicit(&shared.queued_fds, 1, .Relaxed)
+					}
+					for b := 1; b < batch && len(shared.queue) > 0; b += 1 {
+						extra := pop(&shared.queue)
+						sync.atomic_sub_explicit(&shared.queued, 1, .Relaxed)
+						if extra.fd >= 0 {
+							sync.atomic_sub_explicit(&shared.queued_fds, 1, .Relaxed)
+						}
+						append(&w.local_queue, extra)
+					}
+					shared.active += 1
+					break
 				}
-				shared.active += 1
-				break
+				if shared.active == 0 {
+					sync.cond_broadcast(&shared.cond)
+					done = true
+					break
+				}
+				sync.atomic_add_explicit(&shared.waiting, 1, .Relaxed)
+				sync.cond_wait(&shared.cond, &shared.mutex)
+				sync.atomic_sub_explicit(&shared.waiting, 1, .Relaxed)
 			}
-			if shared.active == 0 {
-				sync.cond_broadcast(&shared.cond)
-				done = true
-				break
-			}
-			sync.atomic_add_explicit(&shared.waiting, 1, .Relaxed)
-			sync.cond_wait(&shared.cond, &shared.mutex)
-			sync.atomic_sub_explicit(&shared.waiting, 1, .Relaxed)
+			sync.mutex_unlock(&shared.mutex)
 		}
-		sync.mutex_unlock(&shared.mutex)
 
 		if done {
 			break
@@ -520,10 +558,18 @@ worker_run :: proc(w: ^Worker) {
 			process_path(w, item.path)
 		}
 
-		sync.mutex_lock(&shared.mutex)
-		shared.active -= 1
-		sync.cond_broadcast(&shared.cond)
-		sync.mutex_unlock(&shared.mutex)
+		if len(w.local_queue) == 0 {
+			should_wake := false
+			sync.mutex_lock(&shared.mutex)
+			shared.active -= 1
+			if shared.active == 0 {
+				should_wake = sync.atomic_load_explicit(&shared.waiting, .Relaxed) > 0
+			}
+			sync.mutex_unlock(&shared.mutex)
+			if should_wake {
+				sync.cond_broadcast(&shared.cond)
+			}
+		}
 	}
 }
 
@@ -548,7 +594,7 @@ dedup_hardlinks :: proc(workers: []Worker, total_disk: ^i64, total_apparent: ^i6
 	mask := u64(size - 1)
 
 	for i := 0; i < len(workers); i += 1 {
-		for e in workers[i].hardlinks {
+		for &e in workers[i].hardlinks {
 			h := (u64(e.dev) * 0x9e3779b97f4a7c15) ~ (e.ino * 0xc2b2ae3d27d4eb4f)
 			h = h ~ (h >> 33)
 			h *= 0xff51afd7ed558ccd
@@ -572,7 +618,7 @@ dedup_hardlinks :: proc(workers: []Worker, total_disk: ^i64, total_apparent: ^i6
 		}
 	}
 
-	for slot in table {
+	for &slot in table {
 		if slot.used {
 			total_disk^ += slot.alloc
 			total_apparent^ += slot.apparent
@@ -697,14 +743,14 @@ main :: proc() {
 
 	num := thread_opt
 	if num <= 0 {
-		ncpu := int(sysconf(58))
-		if ncpu < 1 {
-			ncpu = 1
+		ncpu := int(sys_sysconf(58))
+		num = ncpu + 2
+		if num < 1 {
+			num = 1
 		}
-		if ncpu > 12 {
-			ncpu = 12
+		if num > 12 {
+			num = 12
 		}
-		num = ncpu
 	} else if num > 64 {
 		num = 64
 	}
@@ -718,7 +764,7 @@ main :: proc() {
 		append(&shared.queue, Work_Item{fd = -1, path = root_c})
 		sync.atomic_store_explicit(&shared.queued, 1, .Relaxed)
 	} else {
-		root_fd := open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		root_fd := sys_open(root_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		free_cstring(root_c)
 		if root_fd >= 0 {
 			append(&shared.queue, Work_Item{fd = root_fd})

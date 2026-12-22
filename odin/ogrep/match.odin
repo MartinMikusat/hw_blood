@@ -358,14 +358,14 @@ matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: 
 
 	// Pure literal or small literal alternation.
 	pure := len(root.alts) <= 8
-	for alt in root.alts {
+	for &alt in root.alts {
 		pure = pure && len(alt) > 0
 		for n in alt {
 			pure = pure && n.kind == .Byte
 		}
 	}
 	if pure {
-		for alt in root.alts {
+		for &alt in root.alts {
 			lit := make([]u8, len(alt))
 			for n, i in alt {
 				lit[i] = n.ch
@@ -373,6 +373,68 @@ matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: 
 			append(&m.lits, lit)
 		}
 		return m, true
+	}
+
+	// Line-oriented lookaround fast path: a positive literal lookbehind, a literal
+	// run, and a positive literal lookahead match a line iff their concatenation
+	// appears on it.
+	if len(root.alts) == 1 {
+		seq := root.alts[0][:]
+		lit: [dynamic]u8
+		look_ok := len(seq) > 0
+		i := 0
+		if look_ok && seq[0].kind == .Look && seq[0].behind && !seq[0].negate {
+			n := seq[0]
+			if len(n.alts) == 1 {
+				for b in n.alts[0] {
+					if b.kind != .Byte || b.ch == '\n' {
+						look_ok = false
+						break
+					}
+					append(&lit, b.ch)
+				}
+				if look_ok {
+					i = 1
+				}
+			} else {
+				look_ok = false
+			}
+		}
+		if look_ok {
+			for i < len(seq) && seq[i].kind == .Byte {
+				if seq[i].ch == '\n' {
+					look_ok = false
+					break
+				}
+				append(&lit, seq[i].ch)
+				i += 1
+			}
+		}
+		if look_ok && i < len(seq) {
+			n := seq[i]
+			if i == len(seq) - 1 && n.kind == .Look && !n.behind && !n.negate && len(n.alts) == 1 {
+				for b in n.alts[0] {
+					if b.kind != .Byte || b.ch == '\n' {
+						look_ok = false
+						break
+					}
+					append(&lit, b.ch)
+				}
+				if look_ok {
+					i += 1
+				}
+			} else {
+				look_ok = false
+			}
+		}
+		if look_ok && i == len(seq) && len(lit) > 0 {
+			out := make([]u8, len(lit))
+			copy(out, lit[:])
+			append(&m.lits, out)
+			delete(lit)
+			return m, true
+		}
+		delete(lit)
 	}
 
 	m.mode = .Regex
@@ -429,7 +491,7 @@ matcher_compile :: proc(pattern: string, fixed, pcre, ignore_case: bool) -> (m: 
 
 matcher_destroy :: proc(m: ^Matcher) {
 	for n in m.nodes {
-		for alt in n.alts {
+		for &alt in n.alts {
 			delete(alt)
 		}
 		delete(n.alts)
@@ -523,7 +585,7 @@ bt_repeat :: proc(m: ^Matcher, r: ^Node, count, pos: int, k: ^Cont) -> bool {
 }
 
 bt_group :: proc(m: ^Matcher, n: ^Node, pos: int, k: ^Cont) -> bool {
-	for alt in n.alts {
+	for &alt in n.alts {
 		if bt_seq(m, alt[:], 0, pos, k) {
 			return true
 		}
@@ -537,7 +599,7 @@ alts_byte_bounds :: proc(alts: [][dynamic]^Node) -> (lo, hi: int) {
 	}
 	lo = max(int)
 	hi = 0
-	for alt in alts {
+	for &alt in alts {
 		alo, ahi := 0, 0
 		for item in alt {
 			il, ih := node_byte_bounds(item)
@@ -745,8 +807,22 @@ bytes_equal :: #force_inline proc(m: ^Matcher, a, b: []u8) -> bool {
 	return true
 }
 
-load16 :: #force_inline proc(data: []u8, i: int) -> V16 {
-	return intrinsics.unaligned_load((^V16)(raw_data(data[i:i + 16])))
+load16 :: #force_inline proc(p: [^]u8, i: int) -> V16 {
+	return intrinsics.unaligned_load((^V16)(&p[i]))
+}
+
+mem_eq_raw :: #force_inline proc(a, b: [^]u8, n: int) -> bool #no_bounds_check {
+	for k := 0; k < n; k += 1 {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+extract_u64_pair :: #force_inline proc(v: V16) -> (u64, u64) {
+	v2 := transmute(#simd[2]u64)v
+	return simd.extract(v2, 0), simd.extract(v2, 1)
 }
 
 // Lanes are compared as (v | mask) == want; mask folds ASCII letters.
@@ -755,27 +831,109 @@ find_anchor :: proc(m: ^Matcher, c: u8) -> (mask, want: V16) {
 	return V16(bit), V16(c | bit)
 }
 
-find_byte :: proc(data: []u8, from: int, c: u8) -> int {
+// Rarity rank: lower is rarer (better anchor).
+anchor_rank :: proc(c: u8, fold: bool) -> int {
+	b := lower(c) if fold else c
+	switch b {
+	case ' ': return 250
+	case '\n', '\t', '\r': return 245
+	case 'e': return 240
+	case 't': return 235
+	case 'a': return 230
+	case 'o': return 225
+	case 'i': return 220
+	case 'n': return 215
+	case 's': return 210
+	case 'r': return 205
+	case 'h': return 200
+	case 'l': return 195
+	case 'd': return 185
+	case 'c': return 180
+	case 'u': return 175
+	case 'm': return 170
+	case 'f': return 165
+	case 'p': return 160
+	case 'g': return 155
+	case 'w': return 150
+	case 'y': return 145
+	case 'b': return 140
+	case 'v': return 135
+	case 'k': return 130
+	case 'x': return 125
+	case 'j': return 115
+	case 'q': return 110
+	case 'z': return 105
+	case '0' ..= '9': return 100
+	case '(', ')', '{', '}', '[', ']', ';', ',', '.', '=', ':', '<', '>', '"', '\'', '_', '-', '+', '*', '/', '\\', '|', '&', '!', '?', '#', '$', '%', '^', '~', '`', '@': return 20
+	case: return 80
+	}
+	return 100
+}
+
+pick_anchors :: #force_inline proc(lit: []u8, fold: bool) -> (o0, o1: int) {
+	n := len(lit)
+	if n <= 2 {
+		return 0, max(n - 1, 0)
+	}
+	best0, r0 := 0, anchor_rank(lit[0], fold)
+	for k in 1 ..< n {
+		r := anchor_rank(lit[k], fold)
+		if r < r0 {
+			best0, r0 = k, r
+		}
+	}
+	b0 := lit[best0]
+	best1, r1 := -1, max(int)
+	for k in 0 ..< n {
+		if k == best0 {
+			continue
+		}
+		r := anchor_rank(lit[k], fold)
+		same := (lower(lit[k]) == lower(b0)) if fold else (lit[k] == b0)
+		if same {
+			r += 1
+		}
+		sep := k - best0
+		if sep < 0 {
+			sep = -sep
+		}
+		best_sep := best1 - best0
+		if best_sep < 0 {
+			best_sep = -best_sep
+		}
+		if r < r1 || (r == r1 && sep > best_sep) {
+			best1, r1 = k, r
+		}
+	}
+	if best0 < best1 {
+		return best0, best1
+	}
+	return best1, best0
+}
+
+find_byte :: proc(data: []u8, from: int, c: u8) -> int #no_bounds_check {
+	p := raw_data(data)
 	i := from
 	want := V16(c)
 	for ; i + 16 <= len(data); i += 16 {
-		bits := transmute([2]u64)simd.lanes_eq(load16(data, i), want)
-		if bits[0] != 0 {
-			return i + int(intrinsics.count_trailing_zeros(bits[0])) / 8
+		eq := simd.lanes_eq(load16(p, i), want)
+		lo, hi := extract_u64_pair(eq)
+		if lo != 0 {
+			return i + int(intrinsics.count_trailing_zeros(lo) >> 3)
 		}
-		if bits[1] != 0 {
-			return i + 8 + int(intrinsics.count_trailing_zeros(bits[1])) / 8
+		if hi != 0 {
+			return i + 8 + int(intrinsics.count_trailing_zeros(hi) >> 3)
 		}
 	}
 	for ; i < len(data); i += 1 {
-		if data[i] == c {
+		if p[i] == c {
 			return i
 		}
 	}
 	return len(data)
 }
 
-find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int {
+find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 	size := len(lit)
 	if size == 0 {
 		return from
@@ -783,17 +941,19 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int {
 	if !m.fold {
 		return find_exact(data, from, lit)
 	}
-	last := size - 1
-	m0, w0 := find_anchor(m, lit[0])
-	m1, w1 := find_anchor(m, lit[last])
+	o0, o1 := pick_anchors(lit, true)
+	max_off := o1
+	m0, w0 := find_anchor(m, lit[o0])
+	m1, w1 := find_anchor(m, lit[o1])
+	p := raw_data(data)
 	i := from
-	for i + last + 16 <= len(data) {
+	for i + max_off + 16 <= len(data) {
 		// Skip 64-byte blocks without any candidate.
-		for i + last + 64 <= len(data) {
+		for i + max_off + 64 <= len(data) {
 			any_hit: V16
 			for off := 0; off < 64; off += 16 {
-				a := simd.lanes_eq(load16(data, i + off) | m0, w0)
-				b := simd.lanes_eq(load16(data, i + off + last) | m1, w1)
+				a := simd.lanes_eq(load16(p, i + off + o0) | m0, w0)
+				b := simd.lanes_eq(load16(p, i + off + o1) | m1, w1)
 				any_hit = any_hit | (a & b)
 			}
 			if simd.reduce_or(any_hit) != 0 {
@@ -801,16 +961,20 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int {
 			}
 			i += 64
 		}
-		if i + last + 16 > len(data) {
+		if i + max_off + 16 > len(data) {
 			break
 		}
-		eq := simd.lanes_eq(load16(data, i) | m0, w0) & simd.lanes_eq(load16(data, i + last) | m1, w1)
-		bits := transmute([2]u64)eq
+		eq := simd.lanes_eq(load16(p, i + o0) | m0, w0) & simd.lanes_eq(load16(p, i + o1) | m1, w1)
+		if simd.reduce_or(eq) == 0 {
+			i += 16
+			continue
+		}
+		lo, hi := extract_u64_pair(eq)
 		for half in 0 ..< 2 {
-			b := bits[half]
+			b := lo if half == 0 else hi
 			for b != 0 {
 				shift := intrinsics.count_trailing_zeros(b)
-				pos := i + half * 8 + int(shift) / 8
+				pos := i + half * 8 + int(shift >> 3)
 				if bytes_equal(m, data[pos:pos + size], lit) {
 					return pos
 				}
@@ -827,33 +991,49 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int {
 	return len(data)
 }
 
-// Case-sensitive literal search on first and last byte.
+// Case-sensitive literal search on two rarest anchor bytes.
 find_exact :: proc(data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 	size := len(lit)
-	last := size - 1
-	v_first, v_last := V16(lit[0]), V16(lit[last])
+	p := raw_data(data)
+	lit_p := raw_data(lit)
+	o0, o1 := pick_anchors(lit, false)
+	max_off := o1
+	v0, v1 := V16(lit_p[o0]), V16(lit_p[o1])
+	lit4: u32
+	if size == 5 {
+		lit4 = intrinsics.unaligned_load((^u32)(lit_p))
+	}
 	i := from
-	for i + last + 16 <= len(data) {
-		for i + last + 64 <= len(data) {
-			h0 := simd.lanes_eq(load16(data, i), v_first) & simd.lanes_eq(load16(data, i + last), v_last)
-			h1 := simd.lanes_eq(load16(data, i + 16), v_first) & simd.lanes_eq(load16(data, i + last + 16), v_last)
-			h2 := simd.lanes_eq(load16(data, i + 32), v_first) & simd.lanes_eq(load16(data, i + last + 32), v_last)
-			h3 := simd.lanes_eq(load16(data, i + 48), v_first) & simd.lanes_eq(load16(data, i + last + 48), v_last)
+	for i + max_off + 16 <= len(data) {
+		for i + max_off + 64 <= len(data) {
+			h0 := simd.lanes_eq(load16(p, i + o0), v0) & simd.lanes_eq(load16(p, i + o1), v1)
+			h1 := simd.lanes_eq(load16(p, i + 16 + o0), v0) & simd.lanes_eq(load16(p, i + 16 + o1), v1)
+			h2 := simd.lanes_eq(load16(p, i + 32 + o0), v0) & simd.lanes_eq(load16(p, i + 32 + o1), v1)
+			h3 := simd.lanes_eq(load16(p, i + 48 + o0), v0) & simd.lanes_eq(load16(p, i + 48 + o1), v1)
 			if simd.reduce_or((h0 | h1) | (h2 | h3)) != 0 {
 				break
 			}
 			i += 64
 		}
-		if i + last + 16 > len(data) {
+		if i + max_off + 16 > len(data) {
 			break
 		}
-		bits := transmute([2]u64)(simd.lanes_eq(load16(data, i), v_first) & simd.lanes_eq(load16(data, i + last), v_last))
+		eq := simd.lanes_eq(load16(p, i + o0), v0) & simd.lanes_eq(load16(p, i + o1), v1)
+		if simd.reduce_or(eq) == 0 {
+			i += 16
+			continue
+		}
+		lo, hi := extract_u64_pair(eq)
 		for half in 0 ..< 2 {
-			b := bits[half]
+			b := lo if half == 0 else hi
 			for b != 0 {
 				shift := intrinsics.count_trailing_zeros(b)
-				pos := i + half * 8 + int(shift) / 8
-				if string(data[pos:pos + size]) == string(lit) {
+				pos := i + half * 8 + int(shift >> 3)
+				if size == 5 {
+					if intrinsics.unaligned_load((^u32)(&p[pos])) == lit4 && p[pos + 4] == lit_p[4] {
+						return pos
+					}
+				} else if mem_eq_raw(p[pos:], lit_p, size) {
 					return pos
 				}
 				b &~= u64(0xff) << shift
@@ -862,7 +1042,7 @@ find_exact :: proc(data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 		i += 16
 	}
 	for ; i + size <= len(data); i += 1 {
-		if string(data[i:i + size]) == string(lit) {
+		if mem_eq_raw(p[i:], lit_p, size) {
 			return i
 		}
 	}
@@ -871,35 +1051,19 @@ find_exact :: proc(data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 
 // find_byte for sparse hits: one reduction per 64 bytes.
 find_sparse :: proc(data: []u8, from: int, c: u8) -> int #no_bounds_check {
+	p := raw_data(data)
 	want := V16(c)
 	i := from
 	for ; i + 64 <= len(data); i += 64 {
-		h0 := simd.lanes_eq(load16(data, i), want)
-		h1 := simd.lanes_eq(load16(data, i + 16), want)
-		h2 := simd.lanes_eq(load16(data, i + 32), want)
-		h3 := simd.lanes_eq(load16(data, i + 48), want)
+		h0 := simd.lanes_eq(load16(p, i), want)
+		h1 := simd.lanes_eq(load16(p, i + 16), want)
+		h2 := simd.lanes_eq(load16(p, i + 32), want)
+		h3 := simd.lanes_eq(load16(p, i + 48), want)
 		if simd.reduce_or((h0 | h1) | (h2 | h3)) != 0 {
 			break
 		}
 	}
 	return find_byte(data, i, c)
-}
-
-// Skips 64-byte blocks that hold none of four bytes.
-find_skip4 :: proc(data: []u8, from: int, a, b, c, d: V16) -> int #no_bounds_check {
-	i := from
-	for ; i + 64 <= len(data); i += 64 {
-		v0, v1 := load16(data, i), load16(data, i + 16)
-		v2, v3 := load16(data, i + 32), load16(data, i + 48)
-		h0 := simd.lanes_eq(v0, a) | simd.lanes_eq(v0, b) | simd.lanes_eq(v0, c) | simd.lanes_eq(v0, d)
-		h1 := simd.lanes_eq(v1, a) | simd.lanes_eq(v1, b) | simd.lanes_eq(v1, c) | simd.lanes_eq(v1, d)
-		h2 := simd.lanes_eq(v2, a) | simd.lanes_eq(v2, b) | simd.lanes_eq(v2, c) | simd.lanes_eq(v2, d)
-		h3 := simd.lanes_eq(v3, a) | simd.lanes_eq(v3, b) | simd.lanes_eq(v3, c) | simd.lanes_eq(v3, d)
-		if simd.reduce_or((h0 | h1) | (h2 | h3)) != 0 {
-			break
-		}
-	}
-	return i
 }
 
 find_any_at :: proc(m: ^Matcher, data: []u8, pos: int) -> bool {
@@ -911,56 +1075,155 @@ find_any_at :: proc(m: ^Matcher, data: []u8, pos: int) -> bool {
 	return false
 }
 
-find_multi :: proc(m: ^Matcher, data: []u8, from: int) -> int {
-	masks, wants: [8]V16
+check_multi_16 :: #force_inline proc(m: ^Matcher, data: []u8, base: int, eq: V16) -> int #no_bounds_check {
+	lo, hi := extract_u64_pair(eq)
+	for half in 0 ..< 2 {
+		b := lo if half == 0 else hi
+		for b != 0 {
+			shift := intrinsics.count_trailing_zeros(b)
+			pos := base + half * 8 + int(shift >> 3)
+			if find_any_at(m, data, pos) {
+				return pos
+			}
+			b &~= u64(0xff) << shift
+		}
+	}
+	return -1
+}
+
+find_multi :: proc(m: ^Matcher, data: []u8, from: int) -> int #no_bounds_check {
+	p := raw_data(data)
 	n := len(m.lits)
+	i := from
+	if !m.fold && n >= 1 && n <= 4 {
+		v0 := V16(m.lits[0][0])
+		v1, v2, v3: V16
+		if n > 1 {
+			v1 = V16(m.lits[1][0])
+		}
+		if n > 2 {
+			v2 = V16(m.lits[2][0])
+		}
+		if n > 3 {
+			v3 = V16(m.lits[3][0])
+		}
+		for ; i + 64 <= len(data); i += 64 {
+			x0 := load16(p, i)
+			x1 := load16(p, i + 16)
+			x2 := load16(p, i + 32)
+			x3 := load16(p, i + 48)
+			eq0 := simd.lanes_eq(x0, v0)
+			eq1 := simd.lanes_eq(x1, v0)
+			eq2 := simd.lanes_eq(x2, v0)
+			eq3 := simd.lanes_eq(x3, v0)
+			if n > 1 {
+				eq0 = eq0 | simd.lanes_eq(x0, v1)
+				eq1 = eq1 | simd.lanes_eq(x1, v1)
+				eq2 = eq2 | simd.lanes_eq(x2, v1)
+				eq3 = eq3 | simd.lanes_eq(x3, v1)
+			}
+			if n > 2 {
+				eq0 = eq0 | simd.lanes_eq(x0, v2)
+				eq1 = eq1 | simd.lanes_eq(x1, v2)
+				eq2 = eq2 | simd.lanes_eq(x2, v2)
+				eq3 = eq3 | simd.lanes_eq(x3, v2)
+			}
+			if n > 3 {
+				eq0 = eq0 | simd.lanes_eq(x0, v3)
+				eq1 = eq1 | simd.lanes_eq(x1, v3)
+				eq2 = eq2 | simd.lanes_eq(x2, v3)
+				eq3 = eq3 | simd.lanes_eq(x3, v3)
+			}
+			if simd.reduce_or((eq0 | eq1) | (eq2 | eq3)) == 0 {
+				continue
+			}
+			r := check_multi_16(m, data, i, eq0)
+			if r >= 0 {
+				return r
+			}
+			r = check_multi_16(m, data, i + 16, eq1)
+			if r >= 0 {
+				return r
+			}
+			r = check_multi_16(m, data, i + 32, eq2)
+			if r >= 0 {
+				return r
+			}
+			r = check_multi_16(m, data, i + 48, eq3)
+			if r >= 0 {
+				return r
+			}
+		}
+		for ; i + 16 <= len(data); i += 16 {
+			x := load16(p, i)
+			eq := simd.lanes_eq(x, v0)
+			if n > 1 {
+				eq = eq | simd.lanes_eq(x, v1)
+			}
+			if n > 2 {
+				eq = eq | simd.lanes_eq(x, v2)
+			}
+			if n > 3 {
+				eq = eq | simd.lanes_eq(x, v3)
+			}
+			r := check_multi_16(m, data, i, eq)
+			if r >= 0 {
+				return r
+			}
+		}
+		for ; i < len(data); i += 1 {
+			if find_any_at(m, data, i) {
+				return i
+			}
+		}
+		return len(data)
+	}
+	masks, wants: [8]V16
 	for lit, k in m.lits {
 		masks[k], wants[k] = find_anchor(m, lit[0])
 	}
-	// Unique first bytes, for the case-sensitive block skip.
-	first: [4]u8
-	unique := 0
-	for lit in m.lits {
-		seen := false
-		for j in 0 ..< min(unique, 4) {
-			seen = seen || first[j] == lit[0]
+	for ; i + 64 <= len(data); i += 64 {
+		x0 := load16(p, i)
+		x1 := load16(p, i + 16)
+		x2 := load16(p, i + 32)
+		x3 := load16(p, i + 48)
+		eq0, eq1, eq2, eq3: V16
+		for k in 0 ..< n {
+			mk, wk := masks[k], wants[k]
+			eq0 = eq0 | simd.lanes_eq(x0 | mk, wk)
+			eq1 = eq1 | simd.lanes_eq(x1 | mk, wk)
+			eq2 = eq2 | simd.lanes_eq(x2 | mk, wk)
+			eq3 = eq3 | simd.lanes_eq(x3 | mk, wk)
 		}
-		if !seen {
-			if unique < 4 {
-				first[unique] = lit[0]
-			}
-			unique += 1
+		if simd.reduce_or((eq0 | eq1) | (eq2 | eq3)) == 0 {
+			continue
+		}
+		r := check_multi_16(m, data, i, eq0)
+		if r >= 0 {
+			return r
+		}
+		r = check_multi_16(m, data, i + 16, eq1)
+		if r >= 0 {
+			return r
+		}
+		r = check_multi_16(m, data, i + 32, eq2)
+		if r >= 0 {
+			return r
+		}
+		r = check_multi_16(m, data, i + 48, eq3)
+		if r >= 0 {
+			return r
 		}
 	}
-	skip := !m.fold && unique <= 4
-	for j in max(min(unique, 4), 1) ..< 4 {
-		first[j] = first[0]
-	}
-	a, b, c, d := V16(first[0]), V16(first[1]), V16(first[2]), V16(first[3])
-	i := from
 	for ; i + 16 <= len(data); i += 16 {
-		if skip {
-			i = find_skip4(data, i, a, b, c, d)
-			if i + 16 > len(data) {
-				break
-			}
-		}
-		v := load16(data, i)
+		x := load16(p, i)
 		eq: V16
 		for k in 0 ..< n {
-			eq = eq | simd.lanes_eq(v | masks[k], wants[k])
+			eq = eq | simd.lanes_eq(x | masks[k], wants[k])
 		}
-		bits := transmute([2]u64)eq
-		for half in 0 ..< 2 {
-			b := bits[half]
-			for b != 0 {
-				shift := intrinsics.count_trailing_zeros(b)
-				pos := i + half * 8 + int(shift) / 8
-				if find_any_at(m, data, pos) {
-					return pos
-				}
-				b &~= u64(0xff) << shift
-			}
+		r := check_multi_16(m, data, i, eq)
+		if r >= 0 {
+			return r
 		}
 	}
 	for ; i < len(data); i += 1 {

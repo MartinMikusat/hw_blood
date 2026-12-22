@@ -345,7 +345,7 @@ get_step :: proc(v: Value, s: Step) -> Value {
 		return i >= 0 && i < int(v.len) ? items(v)[i] : Value{}
 	}
 	if !s.is_index && v.kind == .Object {
-		for m in fields(v) {
+		for &m in fields(v) {
 			if m.key == s.key || decode_string(m.key) == s.name {
 				return m.val
 			}
@@ -501,7 +501,7 @@ update :: proc(v: Value, steps: []Step, rhs: ^Node) -> Value {
 	defer resize(&scratch_mems, base)
 	found := false
 	if v.kind == .Object {
-		for m in fields(v) {
+		for &m in fields(v) {
 			if m.key == s.key || decode_string(m.key) == s.name {
 				found = true
 				if !remove {

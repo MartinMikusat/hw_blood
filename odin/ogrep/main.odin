@@ -26,8 +26,6 @@ foreign libc {
 	@(link_name = "close$NOCANCEL")
 	sys_close :: proc(fd: c.int) -> c.int ---
 	sysctlbyname :: proc(name: cstring, oldp: rawptr, oldlenp: ^c.size_t, newp: rawptr, newlen: c.size_t) -> c.int ---
-	@(link_name = "openat")
-	sys_openat :: proc(dirfd: c.int, path: cstring, flags: c.int, #c_vararg mode: ..c.int) -> c.int ---
 }
 
 @(default_calling_convention = "c")
@@ -39,11 +37,10 @@ foreign zlib {
 }
 
 O_DIRECTORY :: c.int(0x00100000)
-O_CLOEXEC :: c.int(0x01000000)
 AT_FDCWD :: c.int(-2)
 CHUNK :: 256 * 1024
 FLUSH_AT :: 60000
-HEAD :: 8192
+HEAD :: 65536
 BULK :: 65536
 
 Config :: struct {
@@ -61,7 +58,7 @@ Config :: struct {
 	threads:       int,
 }
 
-Worker :: struct {
+Worker :: struct #align(128) {
 	cfg:     ^Config,
 	matcher: Matcher,
 	out:     [dynamic]u8,
@@ -77,7 +74,11 @@ Worker :: struct {
 	head:    [HEAD]u8,
 }
 
-out_mutex: sync.Mutex
+// Own cache line: output locking must not false-share with queue state.
+Out_Mutex :: struct #align(128) {
+	mutex: sync.Mutex,
+}
+out_mutex: Out_Mutex
 g_io_error: i32
 
 flush_output :: proc(w: ^Worker) {
@@ -86,10 +87,10 @@ flush_output :: proc(w: ^Worker) {
 	}
 	locked := w.cfg.threads > 1
 	if locked {
-		sync.mutex_lock(&out_mutex)
+		sync.mutex_lock(&out_mutex.mutex)
 	}
 	defer if locked {
-		sync.mutex_unlock(&out_mutex)
+		sync.mutex_unlock(&out_mutex.mutex)
 	}
 	off := 0
 	for off < len(w.out) {
@@ -131,9 +132,8 @@ read_file :: proc(w: ^Worker, fd: c.int, regular, skip_binary: bool) -> (data: [
 		}
 		return nil, n == 0
 	}
-	// A full head, or a whole short regular file, decides binary detection early.
-	decided := regular || n == HEAD
-	if skip_binary && decided && is_binary(w.head[:n]) {
+	decided := regular || n >= 8192
+	if skip_binary && is_binary(w.head[:min(n, 8192)]) {
 		return nil, false
 	}
 	if regular && n < HEAD {
@@ -164,7 +164,7 @@ read_file :: proc(w: ^Worker, fd: c.int, regular, skip_binary: bool) -> (data: [
 		}
 		used += got
 	}
-	if skip_binary && !decided && is_binary(w.data[:used]) {
+	if skip_binary && !decided && is_binary(w.data[:min(used, 8192)]) {
 		return nil, false
 	}
 	return w.data[:used], true
@@ -190,7 +190,7 @@ search_file :: proc(w: ^Worker, path: string, regular: bool) {
 // name is opened relative to dirfd; path is the NUL-terminated display path.
 search_file_at :: proc(w: ^Worker, dirfd: c.int, name: cstring, path: string, regular: bool) {
 	cfg := w.cfg
-	fd := sys_openat(dirfd, name, O_CLOEXEC)
+	fd := c.int(posix.openat(posix.FD(dirfd), name, {.CLOEXEC}))
 	if fd < 0 {
 		fmt.eprintfln("ogrep: %s: cannot open", path)
 		sync.atomic_store_explicit(&g_io_error, 1, .Relaxed)
@@ -411,7 +411,7 @@ main :: proc() {
 		ncpu: c.int
 		size := c.size_t(size_of(ncpu))
 		sysctlbyname("hw.logicalcpu", &ncpu, &size, nil, 0)
-		cfg.threads = clamp(int(ncpu), 1, 10)
+		cfg.threads = clamp(int(ncpu) + 2, 1, 12)
 	}
 
 	os.exit(run(&cfg, paths, force_name, force_no_name))

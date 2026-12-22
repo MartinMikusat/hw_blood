@@ -18,6 +18,7 @@ Out :: struct {
 }
 
 g_out: Out
+g_stream: Stream
 
 out_flush :: proc() {
 	if g_out.n == 0 { return }
@@ -122,7 +123,7 @@ v_field :: proc(s: string) -> Value {
 	return Value{kind = .Str, s = s}
 }
 
-val_f64 :: proc(v: Value) -> f64 {
+val_f64 :: proc(#by_ptr v: Value) -> f64 {
 	switch v.kind {
 	case .Num:
 		if v.is_int { return f64(v.i) }
@@ -135,12 +136,12 @@ val_f64 :: proc(v: Value) -> f64 {
 	return 0
 }
 
-val_i64 :: proc(v: Value) -> i64 {
+val_i64 :: proc(#by_ptr v: Value) -> i64 {
 	if v.kind == .Num && v.is_int { return v.i }
 	return i64(val_f64(v))
 }
 
-val_is_int :: proc(v: Value) -> bool {
+val_is_int :: proc(#by_ptr v: Value) -> bool {
 	switch v.kind {
 	case .Num:
 		return v.is_int
@@ -151,7 +152,7 @@ val_is_int :: proc(v: Value) -> bool {
 	return false
 }
 
-truthy :: proc(v: Value) -> bool {
+truthy :: proc(#by_ptr v: Value) -> bool {
 	switch v.kind {
 	case .Num:
 		if v.is_int { return v.i != 0 }
@@ -176,7 +177,7 @@ strip_plus :: proc(s: string) -> string {
 	return s
 }
 
-val_str_slot :: proc(v: Value, slot: int) -> string {
+val_str_slot :: proc(#by_ptr v: Value, slot: int) -> string {
 	switch v.kind {
 	case .Str, .NumStr:
 		return v.s
@@ -201,7 +202,7 @@ val_str_slot :: proc(v: Value, slot: int) -> string {
 
 val_str :: proc(v: Value) -> string { return val_str_slot(v, 0) }
 
-numeric_operand :: proc(v: Value) -> (f: f64, i: i64, is_int: bool, ok: bool) {
+numeric_operand :: proc(#by_ptr v: Value) -> (f: f64, i: i64, is_int: bool, ok: bool) {
 	switch v.kind {
 	case .Num:
 		if v.is_int { return f64(v.i), v.i, true, true }
@@ -214,7 +215,7 @@ numeric_operand :: proc(v: Value) -> (f: f64, i: i64, is_int: bool, ok: bool) {
 	return 0, 0, false, false
 }
 
-cmp_values :: proc(a: Value, b: Value) -> int {
+cmp_values :: proc(#by_ptr a: Value, #by_ptr b: Value) -> int {
 	af, ai, aint, aok := numeric_operand(a)
 	bf, bi, bint, bok := numeric_operand(b)
 	if aok && bok {
@@ -340,76 +341,121 @@ qs_strings :: proc(a: []string, lo: int, hi: int) {
 // Flat open-addressed string -> i64 map (freq fast path)
 // ---------------------------------------------------------------------------
 
-FlatMap :: struct {
-	keys:  []string,
-	vals:  []i64,
-	used:  []bool,
-	cap:   int,
-	count: int,
+// AoS entry: used/hash/key/val share one cache line per probe.
+FreqEntry :: struct {
+	hash:     u64,
+	key_word: u64,
+	key:      string,
+	val:      i64,
+	used:     bool,
 }
 
-fm_hash :: proc(s: string) -> u64 {
-	h: u64 = 1469598103934665603
-	for i := 0; i < len(s); i += 1 {
-		h ~= u64(s[i])
-		h *= 1099511628211
-	}
-	// murmur-style finalizer for low-bit quality
+FlatMap :: struct {
+	entries: []FreqEntry,
+	cap:     int,
+	count:   int,
+}
+
+fm_mix :: proc(word: u64, klen: int) -> u64 {
+	h := (word ~ (u64(klen) * 0x9e3779b97f4a7c15)) * 0xff51afd7ed558ccd
 	h ~= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ~= h >> 33
 	return h
 }
 
-fm_init :: proc(cap_pow2: int) -> FlatMap {
-	return FlatMap{
-		keys = make([]string, cap_pow2),
-		vals = make([]i64, cap_pow2),
-		used = make([]bool, cap_pow2),
-		cap = cap_pow2,
+fm_word_str :: proc(s: string) -> u64 {
+	word: u64 = 0
+	for i := 0; i < len(s) && i < 8; i += 1 {
+		word |= u64(s[i]) << uint(i * 8)
 	}
+	return word
 }
 
+fm_hash_str :: proc(s: string) -> u64 {
+	if len(s) <= 8 { return fm_mix(fm_word_str(s), len(s)) }
+	h: u64 = 1469598103934665603
+	for i := 0; i < len(s); i += 1 {
+		h ~= u64(s[i])
+		h *= 1099511628211
+	}
+	h ~= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ~= h >> 33
+	return h
+}
+
+// Hash key bytes d[cur:cur+klen]; also returns the masked little-endian
+// word for klen <= 8 (0 otherwise). total is len(data) incl. sentinel.
+fm_hash_bytes :: proc(d: [^]u8, cur: int, klen: int, total: int) -> (u64, u64) {
+	if klen <= 8 {
+		word: u64 = 0
+		if klen == 8 && cur + 8 <= total {
+			word = intrinsics.unaligned_load((^u64)(&d[cur]))
+		} else if klen > 0 && cur + 8 <= total {
+			word = intrinsics.unaligned_load((^u64)(&d[cur])) & ((u64(1) << uint(klen * 8)) - 1)
+		} else {
+			for i := 0; i < klen; i += 1 {
+				word |= u64(d[cur + i]) << uint(i * 8)
+			}
+		}
+		return fm_mix(word, klen), word
+	}
+	h: u64 = 1469598103934665603
+	for i := cur; i < cur + klen; i += 1 {
+		h ~= u64(d[i])
+		h *= 1099511628211
+	}
+	h ~= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ~= h >> 33
+	return h, 0
+}
+
+fm_init :: proc(cap_pow2: int) -> FlatMap {
+	return FlatMap{entries = make([]FreqEntry, cap_pow2), cap = cap_pow2}
+}
+
+// cold: rehash uses stored hashes, no recomputation.
 fm_grow :: proc(fm: ^FlatMap) {
-	old_keys := fm.keys
-	old_vals := fm.vals
-	old_used := fm.used
-	old_cap := fm.cap
-	new_cap := old_cap * 2
-	fm.keys = make([]string, new_cap)
-	fm.vals = make([]i64, new_cap)
-	fm.used = make([]bool, new_cap)
+	old := fm.entries
+	new_cap := fm.cap * 2
+	fm.entries = make([]FreqEntry, new_cap)
 	fm.cap = new_cap
 	mask := u64(new_cap - 1)
-	for idx := 0; idx < old_cap; idx += 1 {
-		if !old_used[idx] { continue }
-		k := old_keys[idx]
-		pos := fm_hash(k) & mask
-		for fm.used[pos] { pos = (pos + 1) & mask }
-		fm.used[pos] = true
-		fm.keys[pos] = k
-		fm.vals[pos] = old_vals[idx]
+	for idx := 0; idx < len(old); idx += 1 {
+		e := old[idx]
+		if !e.used { continue }
+		pos := e.hash & mask
+		for fm.entries[pos].used { pos = (pos + 1) & mask }
+		fm.entries[pos] = e
 	}
 }
 
 fm_inc :: proc(fm: ^FlatMap, key: string) {
 	if fm.count * 10 > fm.cap * 7 { fm_grow(fm) }
 	mask := u64(fm.cap - 1)
-	pos := fm_hash(key) & mask
+	h := fm_hash_str(key)
+	word := fm_word_str(key) if len(key) <= 8 else 0
+	pos := int(h & mask)
 	for {
-		if !fm.used[pos] {
-			fm.used[pos] = true
+		e := &fm.entries[pos]
+		if !e.used {
+			e.used = true
+			e.hash = h
+			e.key_word = word
 			// Clone only on first insert: stream buffers are overwritten.
-			fm.keys[pos] = strings.clone(key) if len(key) > 0 else ""
-			fm.vals[pos] = 1
+			e.key = strings.clone(key) if len(key) > 0 else ""
+			e.val = 1
 			fm.count += 1
 			return
 		}
-		if fm.keys[pos] == key {
-			fm.vals[pos] += 1
+		same := (e.key_word == word) if len(key) <= 8 else (e.key == key)
+		if e.hash == h && same {
+			e.val += 1
 			return
 		}
-		pos = (pos + 1) & mask
+		pos = int((u64(pos) + 1) & mask)
 	}
 }
 
@@ -1543,7 +1589,7 @@ assign_to :: proc(it: ^Interp, target: ^Expr, val: Value) {
 
 eval_target :: proc(it: ^Interp, target: ^Expr) -> Value { return eval_expr(it, target) }
 
-arith_values :: proc(op: BinOp, a: Value, b: Value) -> Value {
+arith_values :: proc(op: BinOp, #by_ptr a: Value, #by_ptr b: Value) -> Value {
 	af := val_f64(a)
 	bf := val_f64(b)
 	both_int := val_is_int(a) && val_is_int(b)
@@ -2451,14 +2497,13 @@ write_repl_literal_to_out :: proc(repl: string, needle: string) {
 	}
 }
 
-// Run a detected fast plan over all inputs. Returns true if executed.
-// Caller has already run BEGIN rules; this runs END rules itself
-// (except FreqMap, which writes sorted output directly).
-run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
-	if !it.fs_single { return false }
-	fs := it.fs_byte
-	switch plan.kind {
-	case .SumField:
+// Fast plans, split per query so each hot loop keeps its cursors and
+// accumulators in registers. Cold helpers (stream_chunk, out_flush,
+// fm_grow, parse_num_string, fast_field_cmp) are called across a clean
+// boundary; the chunk loops between those calls touch no stack slots.
+// Caller has already run BEGIN rules; each proc runs END rules itself
+// (except freq, which writes sorted output directly).
+run_fast_sum :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_bounds_check {
 		seed, has_seed := it.vars[plan.var_name]
 		acc_i: i64 = 0
 		acc_f: f64 = 0
@@ -2470,12 +2515,13 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 			acc_i = val_i64(seed)
 			acc_f = f64(acc_i)
 		}
-		st: Stream
+		st := &g_stream
 		for inp in inputs {
-			stream_reset(&st)
+			stream_reset(st)
 			for {
-				data, limit := stream_chunk(&st, inp.fd)
+				data, limit := stream_chunk(st, inp.fd)
 				if limit == 0 { if len(data) == 0 { break } }
+				d := raw_data(data)
 				pos := 0
 				for pos < limit {
 					cur := pos
@@ -2484,8 +2530,12 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 						// whole line is the field; leave cur at pos
 					} else {
 						for f := 1; f < plan.field; f += 1 {
-							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
-							if data[cur] == '\n' { missing = true; break }
+							for {
+								b := d[cur]
+								if b == fs || b == '\n' { break }
+								cur += 1
+							}
+							if d[cur] == '\n' { missing = true; break }
 							cur += 1
 						}
 					}
@@ -2493,30 +2543,42 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 						pos = cur + 1
 						continue
 					}
-					// Inline plain-integer parse from cur.
+					// Inline plain-integer parse from cur (single load).
 					p := cur
 					neg := false
-					if data[p] == '+' || data[p] == '-' {
-						neg = data[p] == '-'
+					b0 := d[p]
+					if b0 == '+' || b0 == '-' {
+						neg = b0 == '-'
 						p += 1
 					}
 					dstart := p
 					v: u64 = 0
-					overflow := false
-					lim: u64 = 9223372036854775808 if neg else 9223372036854775807
-					for data[p] >= '0' && data[p] <= '9' {
-						d := u64(data[p] - '0')
-						if !overflow {
-							if v > (lim - d) / 10 { overflow = true } else { v = v * 10 + d }
-						}
+					for {
+						dig := d[p] - '0'
+						if dig > 9 { break }
+						v = v * 10 + u64(dig)
 						p += 1
 					}
+					digits := p - dstart
+					end_b := d[p]
 					fe := p
-					if p > dstart && !overflow && (data[p] == '\n' || (plan.field > 0 && data[p] == fs)) {
+					if digits > 0 && digits <= 18 && (end_b == '\n' || (plan.field > 0 && end_b == fs)) {
 						iv: i64 = transmute(i64)(~v + 1) if neg else i64(v)
 						if neg && v == 0 { iv = 0 }
 						if !is_float {
-							acc_i += iv
+							// |acc_i| < 4e18 and |iv| < 1e18 (<=18 digits)
+							// cannot overflow; exact promotion check only
+							// near the limit or for >=19-digit values.
+							if digits >= 19 || acc_i > 4000000000000000000 || acc_i < -4000000000000000000 {
+								if (iv > 0 && acc_i > 9223372036854775807 - iv) || (iv < 0 && acc_i < (-9223372036854775807 - 1) - iv) {
+									acc_f = f64(acc_i) + f64(iv)
+									is_float = true
+								} else {
+									acc_i += iv
+								}
+							} else {
+								acc_i += iv
+							}
 						} else {
 							acc_f += f64(iv)
 						}
@@ -2525,14 +2587,23 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 						// Fallback: field slice cur..fe via first fs/nl.
 						fe = cur
 						if plan.field == 0 {
-							for data[fe] != '\n' { fe += 1 }
+							for d[fe] != '\n' { fe += 1 }
 						} else {
-							for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+							for {
+								b := d[fe]
+								if b == fs || b == '\n' { break }
+								fe += 1
+							}
 						}
 						s := string(data[cur:fe])
 						if !is_float {
 							if iv, ok2 := parse_fast_i64(s); ok2 {
-								acc_i += iv
+								if (iv > 0 && acc_i > 9223372036854775807 - iv) || (iv < 0 && acc_i < (-9223372036854775807 - 1) - iv) {
+									acc_f = f64(acc_i) + f64(iv)
+									is_float = true
+								} else {
+									acc_i += iv
+								}
 							} else if fv, _, _, ok3 := parse_num_string(s); ok3 {
 								acc_f = f64(acc_i) + fv
 								is_float = true
@@ -2542,8 +2613,12 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 							if ok3 { acc_f += fv }
 						}
 						p = fe
+						end_b = d[p]
 					}
-					for data[p] != '\n' { p += 1 }
+					if end_b != '\n' {
+						p += 1
+						for d[p] != '\n' { p += 1 }
+					}
 					pos = p + 1
 				}
 				if len(data) == 0 { break }
@@ -2554,9 +2629,10 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 		} else {
 			it.vars[plan.var_name] = v_num_i(acc_i)
 		}
-		exec_end_rules(it)
-		return true
-	case .FilterCount:
+	exec_end_rules(it)
+}
+
+run_fast_filter :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_bounds_check {
 		seed := it.vars[plan.var_name]
 		count := val_i64(seed)
 		// Ascending field order so each line is scanned once, forward.
@@ -2574,17 +2650,34 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 				if plan.cmps[order[i]].field == 0 { sorted_ok = false }
 			}
 		}
-		st: Stream
+		// Per-sorted-position literal pre-extraction for word compares.
+		lit_lens: [32]int
+		lit_u32s: [32]u32
+		lit_ptrs: [32][^]u8
+		if norder <= 32 {
+			for oi in 0..<norder {
+				c := &plan.cmps[order[oi]]
+				if !c.is_num {
+					lit_lens[oi] = len(c.lit_s)
+					if len(c.lit_s) >= 4 {
+						lit_u32s[oi] = intrinsics.unaligned_load((^u32)(raw_data(transmute([]u8)c.lit_s)))
+					}
+					if len(c.lit_s) > 0 { lit_ptrs[oi] = raw_data(transmute([]u8)c.lit_s) }
+				}
+			}
+		}
+		st := &g_stream
 		for inp in inputs {
-			stream_reset(&st)
+			stream_reset(st)
 			for {
-				data, limit := stream_chunk(&st, inp.fd)
+				data, limit := stream_chunk(st, inp.fd)
 				if len(data) == 0 { break }
+				d := raw_data(data)
 				pos := 0
 				for pos < limit {
 					if !sorted_ok {
 						le := pos
-						for data[le] != '\n' { le += 1 }
+						for d[le] != '\n' { le += 1 }
 						pass := true
 						for ci in 0..<len(plan.cmps) {
 							cmp := &plan.cmps[ci]
@@ -2595,13 +2688,13 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 								fs_start := pos
 								miss := false
 								for f := 1; f < cmp.field; f += 1 {
-									for fs_start < le && data[fs_start] != fs { fs_start += 1 }
+									for fs_start < le && d[fs_start] != fs { fs_start += 1 }
 									if fs_start >= le { miss = true; break }
 									fs_start += 1
 								}
 								if !miss {
 									fe2 := fs_start
-									for fe2 < le && data[fe2] != fs { fe2 += 1 }
+									for fe2 < le && d[fe2] != fs { fe2 += 1 }
 									field_s = string(data[fs_start:fe2])
 								}
 							}
@@ -2624,8 +2717,12 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 						// Advance cur to cmp.field start (scalar scan).
 						missing := false
 						for cur_field < cmp.field {
-							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
-							if data[cur] == '\n' { missing = true; break }
+							for {
+								b := d[cur]
+								if b == fs || b == '\n' { break }
+								cur += 1
+							}
+							if d[cur] == '\n' { missing = true; break }
 							cur += 1
 							cur_field += 1
 						}
@@ -2635,29 +2732,32 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 							continue
 						}
 						fe := cur
-						for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+						for {
+							b := d[fe]
+							if b == fs || b == '\n' { break }
+							fe += 1
+						}
 						// Inline compare on data[cur:fe]: length+first-byte
 						// reject for string EQ, inline integer parse otherwise.
 						cmp_pass := false
 						if cmp.is_num && cmp.lit_is_int {
 							pp := cur
 							neg2 := false
-							if data[pp] == '+' || data[pp] == '-' {
-								neg2 = data[pp] == '-'
+							b02 := d[pp]
+							if b02 == '+' || b02 == '-' {
+								neg2 = b02 == '-'
 								pp += 1
 							}
 							ds := pp
 							vv: u64 = 0
-							overflow2 := false
-							lim2: u64 = 9223372036854775808 if neg2 else 9223372036854775807
-							for data[pp] >= '0' && data[pp] <= '9' {
-								d2 := u64(data[pp] - '0')
-								if !overflow2 {
-									if vv > (lim2 - d2) / 10 { overflow2 = true } else { vv = vv * 10 + d2 }
-								}
+							for {
+								dig2 := d[pp] - '0'
+								if dig2 > 9 { break }
+								vv = vv * 10 + u64(dig2)
 								pp += 1
 							}
-							if pp > ds && pp == fe && !overflow2 {
+							digits2 := pp - ds
+							if digits2 > 0 && digits2 <= 18 && pp == fe {
 								iv2: i64 = transmute(i64)(~vv + 1) if neg2 else i64(vv)
 								if neg2 && vv == 0 { iv2 = 0 }
 								cc := 0
@@ -2667,12 +2767,25 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 								cmp_pass = fast_field_cmp(string(data[cur:fe]), cmp)
 							}
 						} else if !cmp.is_num && cmp.op == .EQ {
-							lit := cmp.lit_s
 							flen := fe - cur
-							if flen == len(lit) && (flen == 0 || data[cur] == lit[0]) {
-								cmp_pass = true
-								for j := 1; j < flen; j += 1 {
-									if data[cur + j] != lit[j] { cmp_pass = false; break }
+							lit_len := lit_lens[oi]
+							if flen == lit_len {
+								if lit_len == 0 {
+									cmp_pass = true
+								} else if lit_len >= 4 {
+									// One unaligned u32 compare (2 instrs);
+									// flen == lit_len >= 4 keeps load in-field.
+									if intrinsics.unaligned_load((^u32)(&d[cur])) == lit_u32s[oi] {
+										cmp_pass = true
+										for j := 4; j < lit_len; j += 1 {
+											if d[cur + j] != lit_ptrs[oi][j] { cmp_pass = false; break }
+										}
+									}
+								} else if d[cur] == lit_ptrs[oi][0] {
+									cmp_pass = true
+									for j := 1; j < flen; j += 1 {
+										if d[cur + j] != lit_ptrs[oi][j] { cmp_pass = false; break }
+									}
 								}
 							}
 						} else {
@@ -2684,7 +2797,7 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 							cur = fe
 							break
 						}
-						if data[fe] == '\n' {
+						if d[fe] == '\n' {
 							line_done = true
 							cur = fe
 						} else {
@@ -2693,74 +2806,126 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 						}
 					}
 					if pass { count += plan.delta }
-					for data[cur] != '\n' { cur += 1 }
+					for d[cur] != '\n' { cur += 1 }
 					pos = cur + 1
 				}
 			}
 		}
-		it.vars[plan.var_name] = v_num_i(count)
-		exec_end_rules(it)
-		return true
-	case .FreqMap:
-		fm := fm_init(1024)
-		st: Stream
+	it.vars[plan.var_name] = v_num_i(count)
+	exec_end_rules(it)
+}
+
+run_fast_freq :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_bounds_check {
+	mru_slot := -1
+	fm := fm_init(1024)
+		entries := raw_data(fm.entries)
+		mask := u64(fm.cap - 1)
+		st := &g_stream
 		for inp in inputs {
-			stream_reset(&st)
+			stream_reset(st)
 			for {
-				data, limit := stream_chunk(&st, inp.fd)
+				data, limit := stream_chunk(st, inp.fd)
 				if len(data) == 0 { break }
+				d := raw_data(data)
 				pos := 0
 				for pos < limit {
 					cur := pos
 					missing := false
 					if plan.field > 0 {
 						for f := 1; f < plan.field; f += 1 {
-							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
-							if data[cur] == '\n' { missing = true; break }
+							for {
+								b := d[cur]
+								if b == fs || b == '\n' { break }
+								cur += 1
+							}
+							if d[cur] == '\n' { missing = true; break }
 							cur += 1
 						}
 					}
 					if missing {
 						fm_inc(&fm, "")
+						entries = raw_data(fm.entries)
+						mask = u64(fm.cap - 1)
+						mru_slot = -1
 						pos = cur + 1
 						continue
 					}
 					fe := cur
 					if plan.field == 0 {
-						for data[fe] != '\n' { fe += 1 }
+						for d[fe] != '\n' { fe += 1 }
 					} else {
-						for data[fe] != fs && data[fe] != '\n' { fe += 1 }
-					}
-					// Inline FNV-1a hash + open-addressed probe; clone on insert.
-					{
-						key := string(data[cur:fe])
-						if fm.count * 10 > fm.cap * 7 { fm_grow(&fm) }
-						mask := u64(fm.cap - 1)
-						h: u64 = 1469598103934665603
-						for i := cur; i < fe; i += 1 {
-							h ~= u64(data[i])
-							h *= 1099511628211
-						}
-						h ~= h >> 33
-						h *= 0xff51afd7ed558ccd
-						h ~= h >> 33
-						slot := int(h & mask)
 						for {
-							if !fm.used[slot] {
-								fm.used[slot] = true
-								fm.keys[slot] = strings.clone(key) if len(key) > 0 else ""
-								fm.vals[slot] = 1
-								fm.count += 1
-								break
-							}
-							if fm.keys[slot] == key {
-								fm.vals[slot] += 1
-								break
-							}
-							slot = int((u64(slot) + 1) & mask)
+							b := d[fe]
+							if b == fs || b == '\n' { break }
+							fe += 1
 						}
 					}
-					for data[fe] != '\n' { fe += 1 }
+					// Word-width hash for klen<=8 + AoS probe; clone on insert.
+					// 1-entry MRU hint hits repeated consecutive keys.
+					{
+						klen := fe - cur
+						if fm.count * 10 > fm.cap * 7 {
+							fm_grow(&fm) // cold
+							entries = raw_data(fm.entries)
+							mask = u64(fm.cap - 1)
+							mru_slot = -1
+						}
+						h: u64
+						word: u64 = 0
+						if klen <= 8 && cur + 8 <= len(data) {
+							if klen == 8 {
+								word = intrinsics.unaligned_load((^u64)(&d[cur]))
+							} else if klen > 0 {
+								word = intrinsics.unaligned_load((^u64)(&d[cur])) & ((u64(1) << uint(klen * 8)) - 1)
+							}
+							h = fm_mix(word, klen)
+						} else {
+							h, word = fm_hash_bytes(d, cur, klen, len(data))
+						}
+						hit := false
+						if mru_slot >= 0 {
+							me := &entries[mru_slot]
+							if me.used && me.hash == h {
+								if klen <= 8 {
+									if me.key_word == word && len(me.key) == klen { hit = true }
+								} else if me.key == string(data[cur:fe]) {
+									hit = true
+								}
+							}
+							if hit { me.val += 1 }
+						}
+						if !hit {
+							slot := int(h & mask)
+							for {
+								e := &entries[slot]
+								if !e.used {
+									e.used = true
+									e.hash = h
+									e.key_word = word
+									e.key = strings.clone(string(data[cur:fe])) if klen > 0 else ""
+									e.val = 1
+									fm.count += 1
+									mru_slot = slot
+									break
+								}
+								same := false
+								if e.hash == h {
+									if klen <= 8 {
+										same = e.key_word == word && len(e.key) == klen
+									} else {
+										same = e.key == string(data[cur:fe])
+									}
+								}
+								if same {
+									e.val += 1
+									mru_slot = slot
+									break
+								}
+								slot = int((u64(slot) + 1) & mask)
+							}
+						}
+					}
+					for d[fe] != '\n' { fe += 1 }
 					pos = fe + 1
 				}
 			}
@@ -2770,9 +2935,9 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 		// collect keys, sort, then scan slots for each key via stored index.
 		slot_of_key := make(map[string]int)
 		for idx := 0; idx < fm.cap; idx += 1 {
-			if fm.used[idx] {
-				append(&keys, fm.keys[idx])
-				slot_of_key[fm.keys[idx]] = idx
+			if fm.entries[idx].used {
+				append(&keys, fm.entries[idx].key)
+				slot_of_key[fm.entries[idx].key] = idx
 			}
 		}
 		sort_strings(keys[:])
@@ -2780,108 +2945,249 @@ run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 		for k in keys {
 			out_str(k)
 			out_str(ofs)
-			out_str(val_str(v_num_i(fm.vals[slot_of_key[k]])))
+			out_str(val_str(v_num_i(fm.entries[slot_of_key[k]].val)))
 			out_byte('\n')
 		}
-		return true
-	case .GsubPrint:
-		needle := plan.needle
+}
+
+run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_bounds_check {
+	needle := plan.needle
 		repl := plan.repl
 		repl_plain := true
 		for i := 0; i < len(repl); i += 1 {
 			if repl[i] == '&' || repl[i] == '\\' { repl_plain = false; break }
 		}
-		st: Stream
+		nlen := len(needle)
+		rlen := len(repl)
+		nd := raw_data(transmute([]u8)needle)
+		n0 := nd[0] if nlen > 0 else u8(0)
+		n1 := nd[1] if nlen > 1 else u8(0)
+		n2 := nd[2] if nlen > 2 else u8(0)
+		rd := raw_data(transmute([]u8)repl)
+		r0 := rd[0] if rlen > 0 else u8(0)
+		r1 := rd[1] if rlen > 1 else u8(0)
+		r2 := rd[2] if rlen > 2 else u8(0)
+		// Register-resident output cursor; g_out.n synced only on
+		// flush / generic path / chunk-stream exit.
+		out_ptr := raw_data(g_out.buf[:])
+		out_cap := len(g_out.buf)
+		out_n := g_out.n
+		st := &g_stream
 		for inp in inputs {
-			stream_reset(&st)
+			stream_reset(st)
 			for {
-				data, limit := stream_chunk(&st, inp.fd)
+				data, limit := stream_chunk(st, inp.fd)
 				if len(data) == 0 { break }
+				d := raw_data(data)
 				pos := 0
 				for pos < limit {
 					cur := pos
 					missing := false
 					if plan.field > 0 {
 						for f := 1; f < plan.field; f += 1 {
-							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
-							if data[cur] == '\n' { missing = true; break }
+							for {
+								b := d[cur]
+								if b == fs || b == '\n' { break }
+								cur += 1
+							}
+							if d[cur] == '\n' { missing = true; break }
 							cur += 1
 						}
 					}
 					fe := cur
 					if !missing {
 						if plan.field == 0 {
-							for data[fe] != '\n' { fe += 1 }
+							for d[fe] != '\n' { fe += 1 }
 						} else {
-							for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+							for {
+								b := d[fe]
+								if b == fs || b == '\n' { break }
+								fe += 1
+							}
 						}
 					}
-					// Copy/replace literal needle directly into out buffer.
-					{
+					// Copy/replace literal needle into register-resident out.
+					if repl_plain && nlen > 0 && !missing {
+						line_len := fe - cur
+						factor := rlen
+						if rlen <= nlen { factor = 1 }
+						// ONE conservative flush check per line.
+						if out_n + line_len * factor + rlen + 2 > out_cap {
+							g_out.n = out_n
+							out_flush() // cold
+							out_n = 0
+						}
+						if line_len * factor + rlen + 2 <= out_cap {
+							// Whole line provably fits: zero flush checks,
+							// zero memcpy calls below.
+							if nlen == 3 && rlen == 3 {
+								run_start := cur
+								q := cur
+								for q < fe {
+									c := d[q]
+									if c == n0 && q + 2 < fe && d[q + 1] == n1 && d[q + 2] == n2 {
+										for q - run_start >= 8 {
+											intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&d[run_start])))
+											run_start += 8
+											out_n += 8
+										}
+										for run_start < q {
+											out_ptr[out_n] = d[run_start]
+											run_start += 1
+											out_n += 1
+										}
+										out_ptr[out_n] = r0
+										out_ptr[out_n + 1] = r1
+										out_ptr[out_n + 2] = r2
+										out_n += 3
+										q += 3
+										run_start = q
+										continue
+									}
+									q += 1
+								}
+								for fe - run_start >= 8 {
+									intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&d[run_start])))
+									run_start += 8
+									out_n += 8
+								}
+								for run_start < fe {
+									out_ptr[out_n] = d[run_start]
+									run_start += 1
+									out_n += 1
+								}
+							} else {
+								run_start := cur
+								q := cur
+								for q < fe {
+									c := d[q]
+									if c == n0 && q + nlen <= fe {
+										matched := true
+										for j := 1; j < nlen; j += 1 {
+											if d[q + j] != nd[j] { matched = false; break }
+										}
+										if matched {
+											for q - run_start >= 8 {
+												intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&d[run_start])))
+												run_start += 8
+												out_n += 8
+											}
+											for run_start < q {
+												out_ptr[out_n] = d[run_start]
+												run_start += 1
+												out_n += 1
+											}
+											for j := 0; j < rlen; j += 1 {
+												out_ptr[out_n + j] = rd[j]
+											}
+											out_n += rlen
+											q += nlen
+											run_start = q
+											continue
+										}
+									}
+									q += 1
+								}
+								for fe - run_start >= 8 {
+									intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&d[run_start])))
+									run_start += 8
+									out_n += 8
+								}
+								for run_start < fe {
+									out_ptr[out_n] = d[run_start]
+									run_start += 1
+									out_n += 1
+								}
+							}
+							out_ptr[out_n] = '\n'
+							out_n += 1
+						} else {
+							// Single line exceeds out buffer: stream (cold).
+							g_out.n = out_n
+							run_start := cur
+							q := cur
+							for q < fe {
+								c := d[q]
+								if c == n0 && q + nlen <= fe {
+									matched := true
+									for j := 1; j < nlen; j += 1 {
+										if d[q + j] != nd[j] { matched = false; break }
+									}
+									if matched {
+										if q > run_start { out_write(data[run_start:q]) }
+										out_str(repl)
+										q += nlen
+										run_start = q
+										continue
+									}
+								}
+								q += 1
+							}
+							if fe > run_start { out_write(data[run_start:fe]) }
+							out_byte('\n')
+							out_n = g_out.n
+						}
+					} else {
+						// Generic: &/\ in repl, empty needle, or missing field.
+						g_out.n = out_n
 						run_start := cur
 						q := cur
 						for q < fe {
-							if data[q] == needle[0] && q + len(needle) <= fe {
+							c := d[q]
+							if c == n0 && nlen > 0 && q + nlen <= fe {
 								matched := true
-								for j := 1; j < len(needle); j += 1 {
-									if data[q + j] != needle[j] { matched = false; break }
+								for j := 1; j < nlen; j += 1 {
+									if d[q + j] != nd[j] { matched = false; break }
 								}
 								if matched {
-									if q > run_start {
-										if g_out.n + (q - run_start) > len(g_out.buf) { out_flush() }
-										if g_out.n + (q - run_start) <= len(g_out.buf) {
-											copy(g_out.buf[g_out.n:g_out.n + (q - run_start)], data[run_start:q])
-											g_out.n += q - run_start
-										} else { out_write(data[run_start:q]) }
-									}
+									if q > run_start { out_write(data[run_start:q]) }
 									if repl_plain {
-										if len(repl) > 0 {
-											if g_out.n + len(repl) > len(g_out.buf) { out_flush() }
-											if g_out.n + len(repl) <= len(g_out.buf) {
-												copy(g_out.buf[g_out.n:g_out.n + len(repl)], transmute([]u8)repl)
-												g_out.n += len(repl)
-											} else { out_str(repl) }
-										}
+										out_str(repl)
 									} else {
 										write_repl_literal_to_out(repl, needle)
 									}
-									q += len(needle)
+									q += nlen
 									run_start = q
 									continue
 								}
 							}
 							q += 1
 						}
-						if fe > run_start {
-							if g_out.n + (fe - run_start) > len(g_out.buf) { out_flush() }
-							if g_out.n + (fe - run_start) <= len(g_out.buf) {
-								copy(g_out.buf[g_out.n:g_out.n + (fe - run_start)], data[run_start:fe])
-								g_out.n += fe - run_start
-							} else { out_write(data[run_start:fe]) }
-						}
+						if fe > run_start { out_write(data[run_start:fe]) }
+						out_byte('\n')
+						out_n = g_out.n
 					}
-					out_byte('\n')
-					for data[fe] != '\n' { fe += 1 }
+					for d[fe] != '\n' { fe += 1 }
 					pos = fe + 1
 				}
 			}
 		}
-		exec_end_rules(it)
-		return true
-	case .None:
-		return false
+	g_out.n = out_n
+	exec_end_rules(it)
+}
+
+// Dispatch. Returns true if executed. Caller has already run BEGIN.
+run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
+	if !it.fs_single { return false }
+	fs := it.fs_byte
+	switch plan.kind {
+	case .SumField: run_fast_sum(it, plan, inputs, fs)
+	case .FilterCount: run_fast_filter(it, plan, inputs, fs)
+	case .FreqMap: run_fast_freq(it, plan, inputs, fs)
+	case .GsubPrint: run_fast_gsub(it, plan, inputs, fs)
+	case .None: return false
 	}
-	return false
+	return true
 }
 
 run_general :: proc(it: ^Interp, inputs: []Input) {
 	nr: i64 = 0
 	nl_vec := simd_vec('\n')
-	st: Stream
+	st := &g_stream
 	for inp in inputs {
-		stream_reset(&st)
+		stream_reset(st)
 		for {
-			data, limit := stream_chunk(&st, inp.fd)
+			data, limit := stream_chunk(st, inp.fd)
 			if len(data) == 0 { break }
 			pos := 0
 			for pos < limit {

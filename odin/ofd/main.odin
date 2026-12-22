@@ -15,17 +15,32 @@ foreign import libc "system:c"
 
 @(default_calling_convention="c")
 foreign libc {
-	open             :: proc(path: cstring, flags: c.int, #c_vararg mode: ..c.int) -> c.int ---
-	close            :: proc(fd: c.int) -> c.int ---
-	read             :: proc(fd: c.int, buf: rawptr, count: c.size_t) -> c.long ---
-	write            :: proc(fd: c.int, buf: rawptr, count: c.size_t) -> c.long ---
-	sysconf          :: proc(name: c.int) -> c.long ---
-	getcwd           :: proc(buf: cstring, size: c.size_t) -> cstring ---
-	openat           :: proc(dirfd: c.int, path: cstring, flags: c.int, #c_vararg mode: ..c.int) -> c.int ---
+	@(link_name = "close")
+	sys_close        :: proc(fd: c.int) -> c.int ---
+	@(link_name = "read")
+	sys_read         :: proc(fd: c.int, buf: rawptr, count: c.size_t) -> c.long ---
+	@(link_name = "write")
+	sys_write        :: proc(fd: c.int, buf: rawptr, count: c.size_t) -> c.long ---
+	@(link_name = "sysconf")
+	sys_sysconf      :: proc(name: c.int) -> c.long ---
+	@(link_name = "getcwd")
+	sys_getcwd       :: proc(buf: cstring, size: c.size_t) -> cstring ---
 	getrlimit        :: proc(resource: c.int, rlim: ^Rlimit) -> c.int ---
 	setrlimit        :: proc(resource: c.int, rlim: ^Rlimit) -> c.int ---
+	@(link_name = "pthread_set_qos_class_self_np")
+	set_qos_self     :: proc(qos_class: c.int, priority: c.int) -> c.int ---
 	@(link_name = "__getdirentries64")
 	getdirentries64  :: proc(fd: c.int, buf: rawptr, nbytes: c.size_t, basep: ^i64) -> c.ssize_t ---
+}
+
+sys_open :: #force_inline proc(path: cstring, flags: c.int, mode: c.int = 0) -> c.int {
+	_ = mode
+	return c.int(posix.open(path, transmute(posix.O_Flags)flags))
+}
+
+sys_openat :: #force_inline proc(dirfd: c.int, path: cstring, flags: c.int, mode: c.int = 0) -> c.int {
+	_ = mode
+	return c.int(posix.openat(posix.FD(dirfd), path, transmute(posix.O_Flags)flags))
 }
 
 Rlimit :: struct {
@@ -325,7 +340,7 @@ eval_ignore :: proc(chain: ^Ignore_Node, child_rel, name: []u8, is_dir: bool, w:
 				if len(node.prefix) == 0 {
 					rel = child_rel
 				} else {
-					w.tmp_scratch.len = 0
+					clear(&w.tmp_scratch)
 					append(&w.tmp_scratch, ..bytes_of(node.prefix))
 					append(&w.tmp_scratch, '/')
 					append(&w.tmp_scratch, ..child_rel)
@@ -651,29 +666,29 @@ nfa_match :: proc(w: ^Worker, s: []u8) -> bool {
 	if g_cfg.rx_start < 0 { return false }
 	cur := &w.nfa_clist
 	nxt := &w.nfa_nlist
-	cur.len = 0
-	nxt.len = 0
+	clear(cur)
+	clear(nxt)
 	pos := 0
 	for {
 		rx_add_state(w, cur, w.nfa_seen_cur, g_cfg.rx_start, pos, s)
 		matched := false
-		for i in 0 ..< cur.len {
+		for i in 0 ..< len(cur) {
 			if g_cfg.rx_states[cur[i]].kind == .Match { matched = true; break }
 		}
 		if matched {
-			for i in 0 ..< cur.len { w.nfa_seen_cur[cur[i]] = false }
-			for i in 0 ..< nxt.len { w.nfa_seen_nxt[nxt[i]] = false }
-			cur.len = 0
-			nxt.len = 0
+			for i in 0 ..< len(cur) { w.nfa_seen_cur[cur[i]] = false }
+			for i in 0 ..< len(nxt) { w.nfa_seen_nxt[nxt[i]] = false }
+			clear(cur)
+			clear(nxt)
 			return true
 		}
 		if pos >= len(s) {
-			for i in 0 ..< cur.len { w.nfa_seen_cur[cur[i]] = false }
-			cur.len = 0
+			for i in 0 ..< len(cur) { w.nfa_seen_cur[cur[i]] = false }
+			clear(cur)
 			return false
 		}
 		b := s[pos]
-		for i in 0 ..< cur.len {
+		for i in 0 ..< len(cur) {
 			st := &g_cfg.rx_states[cur[i]]
 			hit := false
 			#partial switch st.kind {
@@ -690,8 +705,8 @@ nfa_match :: proc(w: ^Worker, s: []u8) -> bool {
 			}
 			if hit { rx_add_state(w, nxt, w.nfa_seen_nxt, st.out, pos + 1, s) }
 		}
-		for i in 0 ..< cur.len { w.nfa_seen_cur[cur[i]] = false }
-		cur.len = 0
+		for i in 0 ..< len(cur) { w.nfa_seen_cur[cur[i]] = false }
+		clear(cur)
 		tmp := cur; cur = nxt; nxt = tmp
 		tmp_seen := w.nfa_seen_cur; w.nfa_seen_cur = w.nfa_seen_nxt; w.nfa_seen_nxt = tmp_seen
 		pos += 1
@@ -750,7 +765,7 @@ Raw_Rec :: struct {
 	name_len: int,
 	objtype:  u32,
 }
-Worker :: struct {
+Worker :: struct #align(128) {
 	out_buf:     [dynamic]u8,
 	out_prefix:  [dynamic]u8,
 	dir_buf:     [dynamic]u8,
@@ -760,7 +775,7 @@ Worker :: struct {
 	tmp_scratch: [dynamic]u8,
 	file_buf:    [dynamic]u8,
 	sub_tasks:   [dynamic]Task,
-	raw_buf:     [65536]u8,
+	raw_buf:     []u8,
 	nfa_seen_cur: []bool,
 	nfa_seen_nxt: []bool,
 	nfa_clist:   [dynamic]int,
@@ -771,22 +786,24 @@ Shared :: struct {
 	cond:      sync.Cond,
 	queue:     [dynamic]Task,
 	active:    int,
-	out_mutex: sync.Mutex,
-	assign_mu: sync.Mutex,
-	assign_next: int,
+	_pad0:     [128]u8,
 	waiting:   int,
 	queue_len: int,
+	_pad1:     [128]u8,
 	open_fds:  int,
+	_pad2:     [128]u8,
+	out_mutex: sync.Mutex,
+	_pad3:     [128]u8,
 }
 g_shared: Shared
 g_multi: bool
 g_nthreads: int
 
 init_worker :: proc(w: ^Worker) {
-	reserve(&w.out_buf, 65536)
+	reserve(&w.out_buf, 16384)
 	reserve(&w.out_prefix, 1024)
-	reserve(&w.dir_buf, 65536)
-	reserve(&w.recs, 1024)
+	reserve(&w.dir_buf, 4096)
+	reserve(&w.recs, 256)
 	reserve(&w.rel_scratch, 1024)
 	reserve(&w.path_scratch, 1024)
 	reserve(&w.tmp_scratch, 256)
@@ -803,7 +820,7 @@ write_all_stdout :: proc(data: []u8) {
 	off := 0
 	for off < len(data) {
 		rem := len(data) - off
-		n := int(write(1, rawptr(&data[off]), c.size_t(rem)))
+		n := int(sys_write(1, rawptr(&data[off]), c.size_t(rem)))
 		if n <= 0 { break }
 		off += n
 	}
@@ -813,7 +830,7 @@ flush_worker :: proc(w: ^Worker) {
 	if g_multi { sync.lock(&g_shared.out_mutex) }
 	write_all_stdout(w.out_buf[:])
 	if g_multi { sync.unlock(&g_shared.out_mutex) }
-	w.out_buf.len = 0
+	clear(&w.out_buf)
 }
 out_append :: proc(w: ^Worker, data: []u8) {
 	append(&w.out_buf, ..data)
@@ -836,7 +853,7 @@ try_child_fd :: proc(dirfd: c.int, name: cstring) -> c.int {
 		sync.atomic_add_explicit(&g_shared.open_fds, -1, .Relaxed)
 		return -1
 	}
-	cfd := openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+	cfd := sys_openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 	if cfd < 0 {
 		sync.atomic_add_explicit(&g_shared.open_fds, -1, .Relaxed)
 		return -1
@@ -846,16 +863,23 @@ try_child_fd :: proc(dirfd: c.int, name: cstring) -> c.int {
 // Emit one complete output line: out_prefix + name + ('/' if dir) + '\n'.
 // Flushes (complete lines only) before appending if the line would not fit.
 emit_entry :: proc(w: ^Worker, name: []u8, is_dir: bool) {
-	extra := len(w.out_prefix) + len(name) + 2
-	if len(w.out_buf) + extra > cap(w.out_buf) { flush_worker(w) }
-	append(&w.out_buf, ..w.out_prefix)
-	append(&w.out_buf, ..name)
-	if is_dir { append(&w.out_buf, u8('/')) }
-	append(&w.out_buf, u8('\n'))
+	plen := len(w.out_prefix)
+	nlen := len(name)
+	line_len := plen + nlen + 1
+	if is_dir { line_len += 1 }
+	n := len(w.out_buf)
+	if n + line_len > 65536 { flush_worker(w); n = 0 }
+	non_zero_resize(&w.out_buf, n + line_len)
+	dst := w.out_buf[n:]
+	copy(dst, w.out_prefix[:])
+	copy(dst[plen:], name)
+	p := plen + nlen
+	if is_dir { dst[p] = '/'; p += 1 }
+	dst[p] = '\n'
 	if len(w.out_buf) >= 60000 { flush_worker(w) }
 }
 err_write :: proc(s: string) {
-	if len(s) > 0 { write(2, rawptr(&bytes_of(s)[0]), c.size_t(len(s))) }
+	if len(s) > 0 { sys_write(2, rawptr(&bytes_of(s)[0]), c.size_t(len(s))) }
 }
 USAGE :: "ofd - fast file finder\nUsage: ofd [OPTIONS] [PATTERN] [PATH]...\nOptions:\n  -H, --hidden            Search hidden files\n  -I, --no-ignore         Ignore ignore files\n  -u, --unrestricted      -H and -I\n  -e, --extension EXT     Filter by extension\n  -t, --type TYPE         Filter by type (f/d/l)\n  -j, --threads N         Number of threads (0 = auto)\n  -d, --max-depth N       Max depth\n  -E, --exclude GLOB      Exclude glob\n  -g, --glob              Glob pattern\n  -F, --fixed-strings     Fixed string pattern\n  -p, --full-path         Match full path\n  -i, --ignore-case       Case-insensitive\n  -s, --case-sensitive    Case-sensitive\n  -h, --help              Help\n"
 
@@ -865,31 +889,51 @@ read_named_file :: proc(w: ^Worker, base_len: int, name: []u8) -> (content: []u8
 	append(&w.path_scratch, '/')
 	append(&w.path_scratch, ..name)
 	append(&w.path_scratch, u8(0))
-	fd := open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_CLOEXEC, 0)
-	w.path_scratch.len = base_len
+	fd := sys_open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_CLOEXEC, 0)
+	non_zero_resize(&w.path_scratch, base_len)
 	if fd < 0 { return nil, false }
-	w.file_buf.len = 0
+	clear(&w.file_buf)
 	for {
 		old := len(w.file_buf)
-		resize(&w.file_buf, old + 16384)
-		n := int(read(fd, rawptr(&w.file_buf[old]), c.size_t(16384)))
-		if n <= 0 { w.file_buf.len = old; break }
-		w.file_buf.len = old + n
+		non_zero_resize(&w.file_buf, old + 16384)
+		n := int(sys_read(fd, rawptr(&w.file_buf[old]), c.size_t(16384)))
+		if n <= 0 { non_zero_resize(&w.file_buf, old); break }
+		non_zero_resize(&w.file_buf, old + n)
 	}
-	close(fd)
+	sys_close(fd)
 	return w.file_buf[:], true
+}
+read_named_file_at :: proc(w: ^Worker, dirfd: c.int, cname: cstring) -> (content: []u8, ok: bool) {
+	fd := sys_openat(dirfd, cname, O_RDONLY | O_CLOEXEC, 0)
+	if fd < 0 { return nil, false }
+	clear(&w.file_buf)
+	for {
+		old := len(w.file_buf)
+		non_zero_resize(&w.file_buf, old + 16384)
+		n := int(sys_read(fd, rawptr(&w.file_buf[old]), c.size_t(16384)))
+		if n <= 0 { non_zero_resize(&w.file_buf, old); break }
+		non_zero_resize(&w.file_buf, old + n)
+	}
+	sys_close(fd)
+	return w.file_buf[:], true
+}
+path_exists_at :: proc(dirfd: c.int, cname: cstring) -> bool {
+	fd := sys_openat(dirfd, cname, O_RDONLY | O_CLOEXEC, 0)
+	if fd < 0 { return false }
+	sys_close(fd)
+	return true
 }
 path_exists_suffix :: proc(w: ^Worker, base_len: int, suffix: []u8) -> bool {
 	append(&w.path_scratch, ..suffix)
 	append(&w.path_scratch, u8(0))
-	fd := open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_CLOEXEC, 0)
-	w.path_scratch.len = base_len
+	fd := sys_open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_CLOEXEC, 0)
+	non_zero_resize(&w.path_scratch, base_len)
 	if fd < 0 { return false }
-	close(fd)
+	sys_close(fd)
 	return true
 }
 set_path_base :: proc(w: ^Worker, base: []u8) {
-	w.path_scratch.len = 0
+	clear(&w.path_scratch)
 	append(&w.path_scratch, ..base)
 }
 new_ignore_node :: proc(level: int, dir_rel, prefix: string, rules: []Ignore_Rule, parent: ^Ignore_Node) -> ^Ignore_Node {
@@ -902,13 +946,20 @@ new_ignore_node :: proc(level: int, dir_rel, prefix: string, rules: []Ignore_Rul
 	return n
 }
 // Load .gitignore/.ignore/.fdignore of one directory, but only names seen in its listing.
-load_dir_ignore :: proc(w: ^Worker, base_len: int, task: Task, seen_gitignore, seen_ignore, seen_fdignore: bool) -> ^Ignore_Node {
+load_dir_ignore :: proc(w: ^Worker, fd: c.int, base_len: int, task: Task, seen_gitignore, seen_ignore, seen_fdignore: bool) -> ^Ignore_Node {
 	chain := task.ignore
 	names := [3][]u8{{'.', 'g', 'i', 't', 'i', 'g', 'n', 'o', 'r', 'e'}, {'.', 'i', 'g', 'n', 'o', 'r', 'e'}, {'.', 'f', 'd', 'i', 'g', 'n', 'o', 'r', 'e'}}
+	cnames := [3]string{".gitignore", ".ignore", ".fdignore"}
 	seen := [3]bool{seen_gitignore, seen_ignore, seen_fdignore}
 	for k in 0 ..< 3 {
 		if !seen[k] { continue }
-		content, ok := read_named_file(w, base_len, names[k])
+		content: []u8
+		ok: bool
+		if fd >= 0 {
+			content, ok = read_named_file_at(w, fd, cstring(raw_data(cnames[k])))
+		} else {
+			content, ok = read_named_file(w, base_len, names[k])
+		}
 		if !ok { continue }
 		rules := parse_ignore_content(content)
 		if len(rules) > 0 {
@@ -932,7 +983,7 @@ make_abs_root :: proc(root_fs: string) -> [dynamic]string {
 		append(&abs_buf, ..root_b)
 	} else {
 		cwd_buf := make([]u8, 4096)
-		p := getcwd(transmute(cstring)(rawptr(&cwd_buf[0])), c.size_t(len(cwd_buf)))
+		p := sys_getcwd(transmute(cstring)(rawptr(&cwd_buf[0])), c.size_t(len(cwd_buf)))
 		cwd_len := 0
 		if p != nil {
 			for cwd_len < len(cwd_buf) && cwd_buf[cwd_len] != 0 { cwd_len += 1 }
@@ -950,7 +1001,7 @@ make_abs_root :: proc(root_fs: string) -> [dynamic]string {
 				seg := transmute(string)abs[start:i]
 				if seg == "." {
 				} else if seg == ".." {
-					if len(parts) > 0 { parts.len = len(parts) - 1 }
+					if len(parts) > 0 { _ = pop(&parts) }
 				} else {
 					append(&parts, seg)
 				}
@@ -1104,7 +1155,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 	root := &g_cfg.roots[task.root_idx]
 	// Output prefix for this dir: display-part + rel + '/'. Every emitted
 	// line is out_prefix + name (+ '/' if dir) + '\n'; built once per dir.
-	w.out_prefix.len = 0
+	clear(&w.out_prefix)
 	if g_cfg.explicit_root {
 		if len(root.display) > 0 { append(&w.out_prefix, ..bytes_of(root.display)) }
 		append(&w.out_prefix, '/')
@@ -1114,50 +1165,48 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		append(&w.out_prefix, '/')
 	}
 	// Open this dir: pre-opened fd (openat from parent) when available;
-	// otherwise full-path open. The fs path is also needed to load ignore
-	// files on the general path, so build it whenever fd < 0 or !no_ignore.
+	// otherwise full-path open. Build path_scratch only when fd < 0.
 	fd := task.fd
 	base_len := 0
-	if fd < 0 || !g_cfg.no_ignore {
+	if fd < 0 {
 		set_path_base(w, bytes_of(root.fs))
 		if len(task.rel) > 0 {
 			append(&w.path_scratch, '/')
 			append(&w.path_scratch, ..bytes_of(task.rel))
 		}
 		base_len = len(w.path_scratch)
-	}
-	if fd < 0 {
 		append(&w.path_scratch, u8(0))
-		fd = open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-		w.path_scratch.len = base_len
+		fd = sys_open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		non_zero_resize(&w.path_scratch, base_len)
 		if fd < 0 { return }
 	}
 	defer {
-		close(fd)
+		sys_close(fd)
 		if task.fd >= 0 { sync.atomic_sub_explicit(&g_shared.open_fds, 1, .Relaxed) }
 	}
 	dfd := posix.FD(fd)
+	raw_buf := w.raw_buf
 
 	if g_cfg.no_ignore {
 		entry_depth_fast := task.depth + 1
 		base: i64 = 0
 		for {
-			n := int(getdirentries64(fd, rawptr(&w.raw_buf[0]), c.size_t(len(w.raw_buf)), &base))
+			n := int(getdirentries64(fd, rawptr(&raw_buf[0]), c.size_t(len(raw_buf)), &base))
 			if n <= 0 { break }
 			off := 0
 			for off + 21 <= n {
 				old_off := off
-				reclen := int(intrinsics.unaligned_load((^u16)(&w.raw_buf[old_off + 16])))
+				reclen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 16])))
 				if reclen < 21 || old_off + reclen > n { break }
 				off = old_off + reclen
-				namlen := int(intrinsics.unaligned_load((^u16)(&w.raw_buf[old_off + 18])))
-				dtype := w.raw_buf[old_off + 20]
+				namlen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 18])))
+				dtype := raw_buf[old_off + 20]
 				name_off := old_off + 21
 				if namlen == 0 || name_off + namlen >= old_off + reclen { continue }
-				if w.raw_buf[name_off + namlen] != 0 { continue }
-				name := w.raw_buf[name_off : name_off + namlen]
+				if raw_buf[name_off + namlen] != 0 { continue }
+				name := raw_buf[name_off : name_off + namlen]
 				if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
-				objtype := dirent_objtype(dfd, cast(cstring)(&w.raw_buf[name_off]), dtype)
+				objtype := dirent_objtype(dfd, cast(cstring)(&raw_buf[name_off]), dtype)
 				is_dir := objtype == VDIR
 				if is_dir && !(g_cfg.hidden && g_cfg.no_ignore) && name_is(name, []u8{'.', 'g', 'i', 't'}) { continue }
 				if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
@@ -1165,7 +1214,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 				child_rel := name
 				built_rel := false
 				if len(g_cfg.exclude_rules) > 0 || g_cfg.full_path || (g_cfg.pat_kind == .Glob && contains_b(g_cfg.pattern, '/')) {
-					w.rel_scratch.len = 0
+					clear(&w.rel_scratch)
 					if len(task.rel) > 0 {
 						append(&w.rel_scratch, ..bytes_of(task.rel))
 						append(&w.rel_scratch, '/')
@@ -1181,9 +1230,9 @@ process_dir :: proc(w: ^Worker, task: Task) {
 					emit_entry(w, name, is_dir)
 				}
 				if is_dir && (g_cfg.max_depth == 0 || entry_depth_fast < g_cfg.max_depth) {
-					child_fd := try_child_fd(fd, cast(cstring)(&w.raw_buf[name_off]))
+					child_fd := try_child_fd(fd, cast(cstring)(&raw_buf[name_off]))
 					if !built_rel {
-						w.rel_scratch.len = 0
+						clear(&w.rel_scratch)
 						if len(task.rel) > 0 {
 							append(&w.rel_scratch, ..bytes_of(task.rel))
 							append(&w.rel_scratch, '/')
@@ -1202,29 +1251,29 @@ process_dir :: proc(w: ^Worker, task: Task) {
 	}
 
 	// General path: copy names into dir_buf, detect ignore files, then process.
-	w.recs.len = 0
-	w.dir_buf.len = 0
+	clear(&w.recs)
+	clear(&w.dir_buf)
 	seen_gitignore := false
 	seen_ignore := false
 	seen_fdignore := false
 	base: i64 = 0
 	for {
-		n := int(getdirentries64(fd, rawptr(&w.raw_buf[0]), c.size_t(len(w.raw_buf)), &base))
+		n := int(getdirentries64(fd, rawptr(&raw_buf[0]), c.size_t(len(raw_buf)), &base))
 		if n <= 0 { break }
 		off := 0
 		for off + 21 <= n {
 			old_off := off
-			reclen := int(intrinsics.unaligned_load((^u16)(&w.raw_buf[old_off + 16])))
+			reclen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 16])))
 			if reclen < 21 || old_off + reclen > n { break }
 			off = old_off + reclen
-			namlen := int(intrinsics.unaligned_load((^u16)(&w.raw_buf[old_off + 18])))
-			dtype := w.raw_buf[old_off + 20]
+			namlen := int(intrinsics.unaligned_load((^u16)(&raw_buf[old_off + 18])))
+			dtype := raw_buf[old_off + 20]
 			name_off_raw := old_off + 21
 			if namlen == 0 || name_off_raw + namlen >= old_off + reclen { continue }
-			if w.raw_buf[name_off_raw + namlen] != 0 { continue }
-			name := w.raw_buf[name_off_raw : name_off_raw + namlen]
+			if raw_buf[name_off_raw + namlen] != 0 { continue }
+			name := raw_buf[name_off_raw : name_off_raw + namlen]
 			if (namlen == 1 && name[0] == '.') || (namlen == 2 && name[0] == '.' && name[1] == '.') { continue }
-			objtype := dirent_objtype(dfd, cast(cstring)(&w.raw_buf[name_off_raw]), dtype)
+			objtype := dirent_objtype(dfd, cast(cstring)(&raw_buf[name_off_raw]), dtype)
 			name_off := len(w.dir_buf)
 			append(&w.dir_buf, ..name)
 			append(&w.dir_buf, u8(0))
@@ -1234,7 +1283,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 	}
 	chain := task.ignore
 	if seen_gitignore || seen_ignore || seen_fdignore {
-		chain = load_dir_ignore(w, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
+		chain = load_dir_ignore(w, fd, base_len, task, seen_gitignore, seen_ignore, seen_fdignore)
 	}
 	entry_depth := task.depth + 1
 	for ri in 0 ..< len(w.recs) {
@@ -1245,7 +1294,7 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		if !g_cfg.hidden && len(name) > 0 && name[0] == '.' { continue }
 		if g_cfg.max_depth > 0 && entry_depth > g_cfg.max_depth { continue }
 		// child_rel scratch = task.rel + "/" + name (or name at root)
-		w.rel_scratch.len = 0
+		clear(&w.rel_scratch)
 		if len(task.rel) > 0 {
 			append(&w.rel_scratch, ..bytes_of(task.rel))
 			append(&w.rel_scratch, '/')
@@ -1276,15 +1325,13 @@ process_dir :: proc(w: ^Worker, task: Task) {
 }
 
 // ---------- parallel queue ----------
-worker_main :: proc(t: ^thread.Thread) {
-	_ = t
-	sync.lock(&g_shared.assign_mu)
-	w := new(Worker)
-	init_worker(w)
-	g_shared.assign_next += 1
-	sync.unlock(&g_shared.assign_mu)
+worker_loop :: proc(w: ^Worker) {
+	_ = set_qos_self(0x19, 0)
+	raw_buf: [32768]u8 = ---
+	w.raw_buf = raw_buf[:]
+	defer w.raw_buf = nil
 	stack: [dynamic]Task
-	reserve(&stack, 1024)
+	reserve(&stack, 128)
 	active_held := false
 	nt := g_nthreads
 	if nt < 1 { nt = 1 }
@@ -1293,23 +1340,26 @@ worker_main :: proc(t: ^thread.Thread) {
 			sync.lock(&g_shared.mutex)
 			g_shared.active -= 1
 			active_held = false
-			sync.broadcast(&g_shared.cond)
+			if sync.atomic_load_explicit(&g_shared.waiting, .Relaxed) > 0 {
+				sync.broadcast(&g_shared.cond)
+			}
 			sync.unlock(&g_shared.mutex)
 		}
 		task: Task
 		if len(stack) > 0 {
-			if len(stack) > 1 && sync.atomic_load_explicit(&g_shared.waiting, .Relaxed) > 0 {
+			if len(stack) >= 4 &&
+			   sync.atomic_load_explicit(&g_shared.waiting, .Relaxed) > 0 &&
+			   sync.atomic_load_explicit(&g_shared.queue_len, .Relaxed) == 0 {
 				half := len(stack) / 2
 				sync.lock(&g_shared.mutex)
 				for i in 0 ..< half { append(&g_shared.queue, stack[i]) }
 				sync.atomic_store_explicit(&g_shared.queue_len, len(g_shared.queue), .Relaxed)
 				for i in 0 ..< len(stack) - half { stack[i] = stack[half + i] }
-				stack.len -= half
+				non_zero_resize(&stack, len(stack) - half)
 				sync.broadcast(&g_shared.cond)
 				sync.unlock(&g_shared.mutex)
 			}
-			task = stack[len(stack) - 1]
-			stack.len = len(stack) - 1
+			task = pop(&stack)
 		} else {
 			sync.lock(&g_shared.mutex)
 			sync.atomic_add_explicit(&g_shared.waiting, 1, .Relaxed)
@@ -1325,14 +1375,21 @@ worker_main :: proc(t: ^thread.Thread) {
 				sync.unlock(&g_shared.mutex)
 				continue
 			}
-			task = g_shared.queue[len(g_shared.queue) - 1]
-			g_shared.queue.len = len(g_shared.queue) - 1
+			batch := 1
+			if len(g_shared.queue) > nt {
+				batch = 4
+				if batch > len(g_shared.queue) { batch = len(g_shared.queue) }
+			}
+			task = pop(&g_shared.queue)
+			for b in 1 ..< batch {
+				append(&stack, pop(&g_shared.queue))
+			}
 			sync.atomic_store_explicit(&g_shared.queue_len, len(g_shared.queue), .Relaxed)
 			g_shared.active += 1
 			active_held = true
 			sync.unlock(&g_shared.mutex)
 		}
-		w.sub_tasks.len = 0
+		clear(&w.sub_tasks)
 		process_dir(w, task)
 		if len(w.sub_tasks) > 0 {
 			need := nt * 8
@@ -1342,11 +1399,9 @@ worker_main :: proc(t: ^thread.Thread) {
 				sync.lock(&g_shared.mutex)
 				for i in 0 ..< len(w.sub_tasks) - 1 { append(&g_shared.queue, w.sub_tasks[i]) }
 				sync.atomic_store_explicit(&g_shared.queue_len, len(g_shared.queue), .Relaxed)
-				if active_held {
-					g_shared.active -= 1
-					active_held = false
+				if sync.atomic_load_explicit(&g_shared.waiting, .Relaxed) > 0 {
+					sync.broadcast(&g_shared.cond)
 				}
-				sync.broadcast(&g_shared.cond)
 				sync.unlock(&g_shared.mutex)
 				append(&stack, local_last)
 			} else {
@@ -1356,18 +1411,25 @@ worker_main :: proc(t: ^thread.Thread) {
 	}
 	flush_worker(w)
 }
+worker_main :: proc(t: ^thread.Thread) {
+	w := cast(^Worker)t.data
+	init_worker(w)
+	worker_loop(w)
+}
 run_single :: proc() {
 	w := new(Worker)
 	init_worker(w)
+	raw_buf: [32768]u8 = ---
+	w.raw_buf = raw_buf[:]
+	defer w.raw_buf = nil
 	stack: [dynamic]Task
-	reserve(&stack, 1024)
+	reserve(&stack, 128)
 	for i in 0 ..< len(g_cfg.roots) {
 		append(&stack, Task{rel = "", depth = 0, ignore = g_cfg.roots[i].chain, root_idx = i, fd = -1})
 	}
 	for len(stack) > 0 {
-		task := stack[len(stack) - 1]
-		stack.len = len(stack) - 1
-		w.sub_tasks.len = 0
+		task := pop(&stack)
+		clear(&w.sub_tasks)
 		process_dir(w, task)
 		for i in 0 ..< len(w.sub_tasks) { append(&stack, w.sub_tasks[i]) }
 	}
@@ -1381,12 +1443,17 @@ run_multi :: proc(nthreads: int) {
 		append(&g_shared.queue, Task{rel = "", depth = 0, ignore = g_cfg.roots[i].chain, root_idx = i, fd = -1})
 	}
 	sync.atomic_store_explicit(&g_shared.queue_len, len(g_shared.queue), .Relaxed)
+	workers := make([]Worker, nthreads)
 	threads: [dynamic]^thread.Thread
-	for i in 0 ..< nthreads {
+	reserve(&threads, nthreads - 1)
+	for i in 1 ..< nthreads {
 		t := thread.create(worker_main)
+		t.data = rawptr(&workers[i])
 		append(&threads, t)
 		thread.start(t)
 	}
+	init_worker(&workers[0])
+	worker_loop(&workers[0])
 	for i in 0 ..< len(threads) {
 		thread.join(threads[i])
 		thread.destroy(threads[i])
@@ -1396,7 +1463,7 @@ resolve_threads :: proc() -> int {
 	if g_cfg.threads == 1 { return 1 }
 	n := g_cfg.threads
 	if n == 0 {
-		ncpu := int(sysconf(_SC_NPROCESSORS_ONLN))
+		ncpu := int(sys_sysconf(_SC_NPROCESSORS_ONLN))
 		if ncpu < 1 { ncpu = 1 }
 		n = ncpu
 		if n > 10 { n = 10 }
