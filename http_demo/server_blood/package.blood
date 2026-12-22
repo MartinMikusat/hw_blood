@@ -1,0 +1,11 @@
+Package {
+    name: "server_blood"
+    version: "0.1.0"
+    entry: "server_blood.main"
+    ffi: .Some { value: Ffi { symbols: [
+        "epoll_create1", "epoll_ctl", "epoll_wait",
+        "socket", "bind", "listen", "accept", "accept4", "setsockopt",
+        "read", "write", "recv", "send", "close", "fcntl",
+        "__errno_location"
+    ] } }
+}

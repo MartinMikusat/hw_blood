@@ -14,6 +14,8 @@ http_demo/server_odin_linux
 http_demo/server_odin_linux_nat
 http_demo/server_odin_dbg
 http_demo/server_odin_nobc
+http_demo/server_blood/server_blood
+http_demo/server_blood/.blood/
 *.o
 *.dSYM/
 .DS_Store
