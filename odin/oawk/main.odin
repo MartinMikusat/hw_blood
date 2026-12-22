@@ -2943,7 +2943,7 @@ filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan,
 			if d[fe] == '\n' { line_done = true; cur = fe } else { cur = fe + 1; cur_field = cmp.field + 1 }
 		}
 		if pass { cnt^ += plan.delta }
-		pos = find_nl_simd(d, cur, v_nl) + 1
+		if d[cur] == '\n' { pos = cur + 1 } else { pos = find_nl_simd(d, cur, v_nl) + 1 }
 	}
 	return pos, 0
 }
@@ -3122,7 +3122,7 @@ freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field:
 				slot = int((u64(slot) + 1) & mask)
 			}
 		}
-		pos = find_nl_simd(d, fe, v_nl) + 1
+		if d[fe] == '\n' { pos = fe + 1 } else { pos = find_nl_simd(d, fe + 1, v_nl) + 1 }
 	}
 	return pos, 0
 }
@@ -3172,6 +3172,102 @@ fast_freq_range :: proc(w: ^Awk_Worker) {
 	}
 }
 
+// Call-free leaf for 3-byte needle / 3-byte plain replacement on a
+// nonzero field: no bl calls and no copy() inside (skip/find_nl are
+// #force_inline, byte vectors are built by inline splat loops like the
+// other leaves, so v_fs/v_nl/v_n0 stay in registers). Output is the
+// transformed field plus '\n' (3-for-3, so a line's output length is
+// flen + 1). Returns (line_start, 1) without touching that line when
+// it does not fit out_cap; the caller grows/flushes and resumes there.
+// d guarantees >= 16 readable padding bytes past limit (pread_chunk /
+// stream_chunk), so the 16-byte NEON load at any q < fe <= limit is
+// in bounds; a hit at or past fe is clamped to fe.
+gsub_chunk_leaf :: proc(
+	d: [^]u8, start_pos: int, limit: int, field: int, fs: u8,
+	n0, n1, n2, r0, r1, r2: u8,
+	out_ptr: [^]u8, out_cap: int, out_n_ptr: ^int,
+) -> (next_pos: int, status: int) #no_bounds_check {
+	v_fs_arr: [16]u8
+	for &x in v_fs_arr { x = fs }
+	v_fs := transmute(#simd[16]u8)v_fs_arr
+	v_nl: #simd[16]u8 = '\n'
+	v_n0_arr: [16]u8
+	for &x in v_n0_arr { x = n0 }
+	v_n0 := transmute(#simd[16]u8)v_n0_arr
+	out_n := out_n_ptr^
+	pos := start_pos
+	for pos < limit {
+		cur := pos
+		missing := false
+		for f := 1; f < field; f += 1 {
+			cur = skip_field_simd(d, cur, v_fs, v_nl)
+			if d[cur] == '\n' { missing = true; break }
+			cur += 1
+		}
+		if missing {
+			if out_n + 1 > out_cap { out_n_ptr^ = out_n; return pos, 1 }
+			out_ptr[out_n] = '\n'
+			out_n += 1
+			pos = cur + 1
+			continue
+		}
+		fe := skip_field_simd(d, cur, v_fs, v_nl)
+		flen := fe - cur
+		if out_n + flen + 1 > out_cap { out_n_ptr^ = out_n; return pos, 1 }
+		q := cur
+		for q < fe {
+			if d[q] == n0 && q + 3 <= fe && d[q + 1] == n1 && d[q + 2] == n2 {
+				out_ptr[out_n] = r0
+				out_ptr[out_n + 1] = r1
+				out_ptr[out_n + 2] = r2
+				out_n += 3
+				q += 3
+				continue
+			}
+			// Find next n0 inside [q+1, fe) with one 16-byte NEON
+			// load per step, then copy the non-matching run with
+			// inline unaligned u64 stores plus tail bytes.
+			run_start := q
+			q += 1
+			for q < fe {
+				v := intrinsics.unaligned_load((^#simd[16]u8)(&d[q]))
+				eq := simd.lanes_eq(v, v_n0)
+				w := transmute(#simd[2]u64)eq
+				lo := simd.extract(w, 0)
+				if lo != 0 {
+					hit := q + int(intrinsics.count_trailing_zeros(lo) >> 3)
+					q = hit if hit < fe else fe
+					break
+				}
+				hi := simd.extract(w, 1)
+				if hi != 0 {
+					hit := q + 8 + int(intrinsics.count_trailing_zeros(hi) >> 3)
+					q = hit if hit < fe else fe
+					break
+				}
+				q += 16
+				if q >= fe { q = fe; break }
+			}
+			r := run_start
+			for r + 8 <= q {
+				intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&d[r])))
+				r += 8
+				out_n += 8
+			}
+			for r < q {
+				out_ptr[out_n] = d[r]
+				r += 1
+				out_n += 1
+			}
+		}
+		out_ptr[out_n] = '\n'
+		out_n += 1
+		if d[fe] == '\n' { pos = fe + 1 } else { pos = find_nl_simd(d, fe + 1, v_nl) + 1 }
+	}
+	out_n_ptr^ = out_n
+	return pos, 0
+}
+
 fast_gsub_range :: proc(w: ^Awk_Worker) {
 	plan := w.plan
 	v_fs := simd_vec(w.fs)
@@ -3180,6 +3276,19 @@ fast_gsub_range :: proc(w: ^Awk_Worker) {
 	repl := plan.repl
 	nlen := len(needle)
 	nd := raw_data(transmute([]u8)needle)
+	rlen := len(repl)
+	rd := raw_data(transmute([]u8)repl)
+	repl_plain := true
+	for i := 0; i < rlen; i += 1 {
+		if repl[i] == '&' || repl[i] == '\\' { repl_plain = false; break }
+	}
+	n0 := nd[0] if nlen > 0 else u8(0)
+	n1 := nd[1] if nlen > 1 else u8(0)
+	n2 := nd[2] if nlen > 2 else u8(0)
+	r0 := rd[0] if rlen > 0 else u8(0)
+	r1 := rd[1] if rlen > 1 else u8(0)
+	r2 := rd[2] if rlen > 2 else u8(0)
+	leaf_ok := repl_plain && nlen == 3 && rlen == 3 && plan.field > 0
 	out := &w.out
 	cur_off := w.start
 	carry := 0
@@ -3189,6 +3298,20 @@ fast_gsub_range :: proc(w: ^Awk_Worker) {
 		if len(data) == 0 { break }
 		d := raw_data(data)
 		pos := 0
+		if leaf_ok {
+			out_n := len(out^)
+			if cap(out^) == 0 { reserve(out, limit + 16) }
+			for pos < limit {
+				if cap(out^) > len(out^) { _ = non_zero_resize(out, cap(out^)) }
+				npos, lstat := gsub_chunk_leaf(d, pos, limit, plan.field, w.fs, n0, n1, n2, r0, r1, r2, raw_data(out^[:]), cap(out^), &out_n)
+				pos = npos
+				if lstat == 0 { break }
+				_ = non_zero_resize(out, out_n)
+				reserve(out, out_n + (limit - pos) + 16)
+			}
+			_ = non_zero_resize(out, out_n)
+			continue
+		}
 		for pos < limit {
 			cur := pos
 			missing := false
@@ -3986,6 +4109,19 @@ run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 				d := raw_data(data)
 				pos := 0
 				for pos < limit {
+					if repl_plain && nlen == 3 && rlen == 3 && plan.field > 0 {
+						npos, lstat := gsub_chunk_leaf(d, pos, limit, plan.field, fs, n0, n1, n2, r0, r1, r2, out_ptr, out_cap, &out_n)
+						pos = npos
+						if lstat == 0 { break }
+						g_out.n = out_n
+						out_flush()
+						out_n = 0
+						npos2, lstat2 := gsub_chunk_leaf(d, pos, limit, plan.field, fs, n0, n1, n2, r0, r1, r2, out_ptr, out_cap, &out_n)
+						pos = npos2
+						if lstat2 == 0 { break }
+						// Line still exceeds the empty buffer: fall
+						// through to the cold per-line path below.
+					}
 					cur := pos
 					missing := false
 					if plan.field > 0 {
