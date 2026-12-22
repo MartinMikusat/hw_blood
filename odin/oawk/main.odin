@@ -3281,7 +3281,7 @@ gsub_batch_thread :: proc(t: ^thread.Thread) {
 		if w.gidx < k { fast_gsub_range(w) }
 		sync.lock(&sh.mu)
 		sh.done_count += 1
-		sync.signal(&sh.cond)
+		if sh.done_count == 3 { sync.broadcast(&sh.cond) }
 		sync.unlock(&sh.mu)
 	}
 }
@@ -3875,9 +3875,32 @@ run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 				thread.start(t)
 			}
 			batch_start: i64 = 0
+			align_buf: [4096]u8
 			for batch_start < psize {
 				batch_end := batch_start + (1 << 20)
-				if batch_end > psize { batch_end = psize }
+				if batch_end >= psize {
+					batch_end = psize
+				} else {
+					off := batch_end
+					snapped := psize
+					for off < psize {
+						want := 4096
+						if rem := psize - off; rem < i64(want) { want = int(rem) }
+						got := posix.pread(posix.FD(pfd), raw_data(align_buf[:]), c.size_t(want), posix.off_t(off))
+						if got <= 0 { break }
+						found := false
+						for j := 0; j < int(got); j += 1 {
+							if align_buf[j] == '\n' {
+								snapped = off + i64(j) + 1
+								found = true
+								break
+							}
+						}
+						if found { break }
+						off += i64(got)
+					}
+					batch_end = snapped
+				}
 				k := split_file_lines_in(pfd, batch_start, batch_end, 4, sh.sub_s[:], sh.sub_e[:])
 				if k == 0 { resume_off = batch_start; break }
 				sh.k = k
