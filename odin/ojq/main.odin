@@ -1082,41 +1082,72 @@ run_general :: proc(root: ^Node, span: []u8, pretty, raw: bool) {
 	}
 }
 
+Simd_Vecs :: struct {
+	q, s, lb, rb, lk, rk, top, zero, del: #simd[16]u8,
+}
+
+splat16 :: #force_inline proc(b: u8) -> #simd[16]u8 {
+	return #simd[16]u8{b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b}
+}
+
+make_simd_vecs :: #force_no_inline proc(q, s, lb, rb, lk, rk, top, zero, del: u8) -> Simd_Vecs {
+	return Simd_Vecs{
+		q    = splat16(q),
+		s    = splat16(s),
+		lb   = splat16(lb),
+		rb   = splat16(rb),
+		lk   = splat16(lk),
+		rk   = splat16(rk),
+		top  = splat16(top),
+		zero = splat16(zero),
+		del  = splat16(del),
+	}
+}
+
 // One pass over d tracking { } " \ newline and control bytes. Complete
 // one-object-per-line records increment *count directly. Anything unusual
 // (non-object line, second object on a line, newline inside a string or at
 // depth != 0, raw control byte) returns the start of the offending line so
 // the caller can rewind to the validating path for the remainder.
 // last_start receives the start of the final (possibly incomplete) line.
-count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) -> int #no_bounds_check {
+count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int, sv: ^Simd_Vecs) -> int #no_bounds_check {
 	ptr := raw_data(d)
+	local_count := count^
 	depth := 0
 	in_str := false
 	saw_obj := false
 	skip := 0
 	line_start := 0
-	v_lb: #simd[16]u8 = '{'
-	v_rb: #simd[16]u8 = '}'
-	v_q: #simd[16]u8 = '"'
-	v_s: #simd[16]u8 = '\\'
-	v_top: #simd[16]u8 = 0xe0
-	v_zero: #simd[16]u8 = 0
+	v_lb := sv.lb
+	v_rb := sv.rb
+	v_q := sv.q
+	v_s := sv.s
+	v_top := sv.top
+	v_zero := sv.zero
 	i := 0
 	for i < len(d) {
 		if depth == 0 && !in_str {
 			c := ptr[i]
-			if c == '\n' {
+			if c == '{' {
+				saw_obj = true
+				depth = 1
+			} else if c == '\n' {
 				if saw_obj {
-					count^ += 1
+					local_count += 1
 				}
 				saw_obj = false
 				skip = 0
 				line_start = i + 1
+				last_start^ = i + 1
+				if i + 1 < len(d) && ptr[i + 1] == '{' {
+					saw_obj = true
+					depth = 1
+					i += 2
+					continue
+				}
 			} else if c == ' ' || c == '\t' || c == '\r' {
-			} else if c == '{' {
-				saw_obj = true
-				depth = 1
 			} else {
+				count^ = local_count
 				return line_start
 			}
 			i += 1
@@ -1206,8 +1237,10 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 					if c == '"' {
 						in_str = !in_str
 					} else if c == '\n' {
+						count^ = local_count
 						return line_start
 					} else if c < 0x20 && c != '\t' && c != '\r' {
+						count^ = local_count
 						return line_start
 					} else if in_str {
 						if c == '\\' {
@@ -1241,10 +1274,11 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 		} else if c == '\n' {
 			if i >= skip {
 				if in_str || depth != 0 {
+					count^ = local_count
 					return line_start
 				}
 				if saw_obj {
-					count^ += 1
+					local_count += 1
 				}
 				saw_obj = false
 				skip = 0
@@ -1252,6 +1286,7 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 			}
 		} else if c < 0x20 && c != '\t' && c != '\r' {
 			if i >= skip {
+				count^ = local_count
 				return line_start
 			}
 		} else if in_str {
@@ -1260,12 +1295,14 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 			}
 		} else if c == '{' {
 			if depth == 0 {
+				count^ = local_count
 				return line_start
 			}
 			depth += 1
 		} else if c == '}' {
 			depth -= 1
 			if depth < 0 {
+				count^ = local_count
 				return line_start
 			}
 		}
@@ -1274,10 +1311,12 @@ count_scan_chunk :: proc(d: []u8, final: bool, count: ^int, last_start: ^int) ->
 	last_start^ = line_start
 	if final && saw_obj {
 		if depth != 0 || in_str {
+			count^ = local_count
 			return line_start
 		}
-		count^ += 1
+		local_count += 1
 	}
+	count^ = local_count
 	return -1
 }
 
@@ -1552,6 +1591,7 @@ par_process_range :: proc(w: ^Par_Worker) {
 }
 
 count_process_range :: proc(w: ^Par_Worker) {
+	sv := make_simd_vecs('"', '\\', '{', '}', '[', ']', 0xe0, 0, 0x7f)
 	cnt := 0
 	carry := 0
 	offset := w.start
@@ -1566,7 +1606,7 @@ count_process_range :: proc(w: ^Par_Worker) {
 		total := carry + int(n)
 		final := offset >= w.end
 		last := 0
-		bail := count_scan_chunk(w.buf[:total], final, &cnt, &last)
+		bail := count_scan_chunk(w.buf[:total], final, &cnt, &last, &sv)
 		if bail >= 0 || total - last >= STREAM_CHUNK {
 			w.bailed = true
 			return
@@ -1584,15 +1624,15 @@ count_process_range :: proc(w: ^Par_Worker) {
 // no find_byte_simd pre-pass and no bl calls. bailed=true means the caller
 // discards this worker and par_group_all falls back to the 1T path, which
 // handles -0, floats, arrays, duplicates and malformed JSON identically.
-group_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, counts: ^[1024]i64) -> (bailed: bool) #no_bounds_check {
-	v_q: #simd[16]u8 = '"'
-	v_s: #simd[16]u8 = '\\'
-	v_lb: #simd[16]u8 = '{'
-	v_rb: #simd[16]u8 = '}'
-	v_lk: #simd[16]u8 = '['
-	v_rk: #simd[16]u8 = ']'
-	v_top: #simd[16]u8 = 0xe0
-	v_zero: #simd[16]u8 = 0
+group_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, counts: ^[1024]i64, sv: ^Simd_Vecs) -> (bailed: bool) #no_bounds_check {
+	v_q := sv.q
+	v_s := sv.s
+	v_lb := sv.lb
+	v_rb := sv.rb
+	v_lk := sv.lk
+	v_rk := sv.rk
+	v_top := sv.top
+	v_zero := sv.zero
 	w0: u8 = want_len > 0 ? want[0] : u8(0)
 	pos := 0
 	for pos < limit {
@@ -1886,6 +1926,7 @@ group_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, cou
 // Reads 64 KiB line-aligned pread chunks over [w.start, w.end) with
 // carry-over of the trailing partial line, like count_process_range.
 group_process_range :: proc(w: ^Par_Worker) {
+	sv := make_simd_vecs('"', '\\', '{', '}', '[', ']', 0xe0, 0, 0x7f)
 	if len(w.names) != 1 {
 		w.bailed = true
 		return
@@ -1927,7 +1968,7 @@ group_process_range :: proc(w: ^Par_Worker) {
 				continue
 			}
 		}
-		if group_chunk_leaf(raw_data(w.buf[:]), limit, want_ptr, len(want), &w.counts) {
+		if group_chunk_leaf(raw_data(w.buf[:]), limit, want_ptr, len(want), &w.counts, &sv) {
 			w.bailed = true
 			return
 		}
@@ -1946,12 +1987,12 @@ group_process_range :: proc(w: ^Par_Worker) {
 // fallback in par_batched_all handles it). No recursion, no bl calls:
 // canonical verification, nested-object verification (1 level) and the
 // mul2 decimal doubling are all inline.
-update_mul2_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, out_ptr: [^]u8, out_cap: int, out_n_ptr: ^int) -> (next_pos: int, status: int) #no_bounds_check {
-	v_q: #simd[16]u8 = '"'
-	v_s: #simd[16]u8 = '\\'
-	v_d: #simd[16]u8 = 0x7f
-	v_top: #simd[16]u8 = 0xe0
-	v_zero: #simd[16]u8 = 0
+update_mul2_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, out_ptr: [^]u8, out_cap: int, out_n_ptr: ^int, sv: ^Simd_Vecs) -> (next_pos: int, status: int) #no_bounds_check {
+	v_q := sv.q
+	v_s := sv.s
+	v_d := sv.del
+	v_top := sv.top
+	v_zero := sv.zero
 	w0: u8 = want_len > 0 ? want[0] : u8(0)
 	pos := 0
 	for pos < limit {
@@ -2416,6 +2457,7 @@ update_mul2_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: in
 // Line-aligned pread caller for update_mul2_chunk_leaf (see group caller
 // for the chunk/carry pattern). Resumes at next_pos after growing w.out.
 update_mul2_process_range :: proc(w: ^Par_Worker) {
+	sv := make_simd_vecs('"', '\\', '{', '}', '[', ']', 0xe0, 0, 0x7f)
 	if w.root == nil || len(w.root.a.steps) == 0 {
 		w.bailed = true
 		return
@@ -2465,7 +2507,7 @@ update_mul2_process_range :: proc(w: ^Par_Worker) {
 		}
 		base := 0
 		for base < limit {
-			next_rel, status := update_mul2_chunk_leaf(&w.buf[base], limit - base, want_ptr, len(want), raw_data(w.out[:]), cap(w.out), &out_n)
+			next_rel, status := update_mul2_chunk_leaf(&w.buf[base], limit - base, want_ptr, len(want), raw_data(w.out[:]), cap(w.out), &out_n, &sv)
 			next_pos := base + next_rel
 			if status == 2 {
 				w.bailed = true
@@ -3425,10 +3467,11 @@ plan_count :: proc(s: ^Stream) {
 		}
 		posix.lseek(s.fd, 0, .SET)
 	}
+	sv := make_simd_vecs('"', '\\', '{', '}', '[', ']', 0xe0, 0, 0x7f)
 	count := 0
 	if s.whole {
 		last := 0
-		bail := count_scan_chunk(s.data, true, &count, &last)
+		bail := count_scan_chunk(s.data, true, &count, &last, &sv)
 		if bail >= 0 {
 			s.pos = bail
 			for {
@@ -3449,7 +3492,7 @@ plan_count :: proc(s: ^Stream) {
 		}
 		final := n == 0
 		last := 0
-		bail := count_scan_chunk(stream_buf[:total], final, &count, &last)
+		bail := count_scan_chunk(stream_buf[:total], final, &count, &last, &sv)
 		if bail >= 0 {
 			count_rest_whole(s, stream_buf[bail:total], &count)
 			break
