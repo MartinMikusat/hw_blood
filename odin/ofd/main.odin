@@ -1128,19 +1128,33 @@ child_rel_or_name :: proc(child_rel, name: []u8) -> []u8 {
 	if g_cfg.full_path { return child_rel }
 	return name
 }
-ext_ok :: proc(name: []u8, is_dir: bool) -> bool {
-	if len(g_cfg.extensions) == 0 { return true }
+ext_ok :: #force_inline proc(name: []u8, is_dir: bool) -> bool {
+	next := len(g_cfg.extensions)
+	if next == 0 { return true }
 	if is_dir { return false }
+	nl := len(name)
+	if next == 1 {
+		want := g_cfg.extensions[0]
+		wl := len(want)
+		for j in 0 ..< wl { if want[j] == '.' { return false } }
+		if nl <= wl + 1 { return false }
+		if name[nl - wl - 1] != '.' { return false }
+		off := nl - wl
+		for j in 0 ..< wl {
+			if lower_ascii(name[off + j]) != want[j] { return false }
+		}
+		return true
+	}
 	dot := -1
-	for i in 0 ..< len(name) { if name[i] == '.' { dot = i } }
-	if dot <= 0 || dot == len(name) - 1 { return false }
+	for i in 0 ..< nl { if name[i] == '.' { dot = i } }
+	if dot <= 0 || dot == nl - 1 { return false }
 	ext := name[dot + 1:]
-	for i in 0 ..< len(g_cfg.extensions) {
+	for i in 0 ..< next {
 		if eq_ci(ext, g_cfg.extensions[i]) { return true }
 	}
 	return false
 }
-type_ok :: proc(objtype: u32) -> bool {
+type_ok :: #force_inline proc(objtype: u32) -> bool {
 	if g_cfg.type_mask == 0 { return true }
 	bit: u32 = 0
 	switch objtype {
@@ -1152,7 +1166,7 @@ type_ok :: proc(objtype: u32) -> bool {
 }
 name_is :: proc(name: []u8, lit: []u8) -> bool { return eq_bytes(name, lit) }
 
-dirent_objtype :: proc(dirfd: posix.FD, name: cstring, dtype: u8) -> u32 {
+dirent_objtype :: #force_inline proc(dirfd: posix.FD, name: cstring, dtype: u8) -> u32 {
 	switch dtype {
 	case 4: return VDIR
 	case 8: return VREG

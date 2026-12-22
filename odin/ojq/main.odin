@@ -187,6 +187,17 @@ find_byte_simd :: proc(d: []u8, b: u8) -> int #no_bounds_check {
 	return -1
 }
 
+// 0-call byte comparator for the hot leaf kernels: a plain loop the
+// compiler inlines, so no bl _runtime.memcmp lands inside SIMD loops.
+raw_bytes_eq :: #force_inline proc(a, b: [^]u8, n: int) -> bool #no_bounds_check {
+	for k := 0; k < n; k += 1 {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
+}
+
 stream_read :: proc(fd: posix.FD, into: []u8) -> int {
 	n := posix.read(fd, raw_data(into), uint(len(into)))
 	if n < 0 {
@@ -1484,6 +1495,16 @@ par_process_line :: proc(w: ^Par_Worker, raw: []u8) -> bool {
 }
 
 par_process_range :: proc(w: ^Par_Worker) {
+	if w.mode == MODE_UPDATE && w.mul2 {
+		update_mul2_process_range(w)
+		return
+	}
+	if w.mode == MODE_SELECT {
+		want_cap := int(w.end - w.start) / 2 + 1024
+		if cap(w.out) < want_cap {
+			reserve(&w.out, want_cap - len(w.out))
+		}
+	}
 	offset := w.start
 	for offset < w.end {
 		want := min(i64(STREAM_CHUNK), w.end - offset)
@@ -1554,6 +1575,844 @@ count_process_range :: proc(w: ^Par_Worker) {
 	w.count = cnt
 }
 
+// Single-pass 0-call leaf kernel for par_group_all: parses each complete
+// line in buf[:limit] (limit ends at '\n') and bumps counts directly, with
+// no find_byte_simd pre-pass and no bl calls. bailed=true means the caller
+// discards this worker and par_group_all falls back to the 1T path, which
+// handles -0, floats, arrays, duplicates and malformed JSON identically.
+group_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, counts: ^[1024]i64) -> (bailed: bool) #no_bounds_check {
+	v_q: #simd[16]u8 = '"'
+	v_s: #simd[16]u8 = '\\'
+	v_lb: #simd[16]u8 = '{'
+	v_rb: #simd[16]u8 = '}'
+	v_lk: #simd[16]u8 = '['
+	v_rk: #simd[16]u8 = ']'
+	v_top: #simd[16]u8 = 0xe0
+	v_zero: #simd[16]u8 = 0
+	w0: u8 = want_len > 0 ? want[0] : u8(0)
+	pos := 0
+	for pos < limit {
+		for pos < limit && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n') {
+			pos += 1
+		}
+		if pos >= limit {
+			break
+		}
+		if buf[pos] != '{' {
+			return true
+		}
+		pos += 1
+		bk := 0
+		have_bk := false
+		if pos < limit && buf[pos] == '}' {
+			return true // empty span: old path bails via span_bucket too
+		}
+		for {
+			if pos >= limit || buf[pos] != '"' {
+				return true
+			}
+			kstart := pos + 1
+			j := kstart
+			for j < limit {
+				c := buf[j]
+				if c == '"' {
+					break
+				}
+				if c == '\\' || c < 0x20 || c == 0x7f {
+					return true
+				}
+				j += 1
+			}
+			if j >= limit || j + 1 >= limit || buf[j + 1] != ':' {
+				return true
+			}
+			klen := j - kstart
+			is_want := klen == want_len && (want_len == 0 || buf[kstart] == w0) && raw_bytes_eq(&buf[kstart], want, want_len)
+			v := j + 2
+			if v >= limit {
+				return true
+			}
+			if is_want {
+				val := 0
+				digits := 0
+				p := v
+				for p < limit && buf[p] >= '0' && buf[p] <= '9' {
+					if digits > 0 && buf[v] == '0' {
+						return true // leading zero: let 1T reject/handle it
+					}
+					digits += 1
+					val = val * 10 + int(buf[p] - '0')
+					if val >= 1024 {
+						return true
+					}
+					p += 1
+				}
+				if digits == 0 || p >= limit || (buf[p] != ',' && buf[p] != '}') {
+					return true // '-0', 200.0, exponent, string, ...: 1T handles
+				}
+				bk = val
+				have_bk = true
+				pos = p
+			} else {
+				c := buf[v]
+				if c == '"' {
+					e := -1
+					jj := v + 1
+					for jj + 16 <= limit {
+						vv := intrinsics.unaligned_load((^#simd[16]u8)(&buf[jj]))
+						hits := simd.bit_or(simd.bit_or(simd.lanes_eq(vv, v_q), simd.lanes_eq(vv, v_s)), simd.lanes_eq(simd.bit_and(vv, v_top), v_zero))
+						lo_s, hi_s := hit_masks(hits)
+						hit_at := -1
+						if lo_s != 0 {
+							hit_at = jj + int(intrinsics.count_trailing_zeros(lo_s) >> 3)
+						} else if hi_s != 0 {
+							hit_at = jj + 8 + int(intrinsics.count_trailing_zeros(hi_s) >> 3)
+						}
+						if hit_at < 0 {
+							jj += 16
+							continue
+						}
+						if buf[hit_at] != '"' {
+							return true // escape or control byte: 1T handles
+						}
+						e = hit_at + 1
+						break
+					}
+					if e < 0 {
+						for jj < limit {
+							cc := buf[jj]
+							if cc == '"' {
+								e = jj + 1
+								break
+							}
+							if cc == '\\' || cc < 0x20 {
+								return true
+							}
+							jj += 1
+						}
+						if e < 0 {
+							return true
+						}
+					}
+					pos = e
+				} else if c == '{' {
+					e2 := -1
+					depth := 0
+					in_str := false
+					jj := v
+					for jj + 16 <= limit && e2 < 0 {
+						vv := intrinsics.unaligned_load((^#simd[16]u8)(&buf[jj]))
+						hits := simd.bit_or(
+							simd.bit_or(simd.lanes_eq(vv, v_q), simd.lanes_eq(vv, v_s)),
+							simd.bit_or(
+								simd.bit_or(simd.lanes_eq(vv, v_lb), simd.lanes_eq(vv, v_rb)),
+								simd.bit_or(simd.bit_or(simd.lanes_eq(vv, v_lk), simd.lanes_eq(vv, v_rk)), simd.lanes_eq(simd.bit_and(vv, v_top), v_zero)),
+							),
+						)
+						lo_f, hi_f := hit_masks(hits)
+						if lo_f == 0 && hi_f == 0 {
+							jj += 16
+							continue
+						}
+						for half in 0 ..< 2 {
+							if e2 >= 0 {
+								break
+							}
+							m := half == 0 ? lo_f : hi_f
+							for m != 0 {
+								pp := jj + half * 8 + int(intrinsics.count_trailing_zeros(m) >> 3)
+								m &= m - 1
+								cc := buf[pp]
+								if cc == '\\' || cc < 0x20 {
+									return true
+								}
+								if cc == '"' {
+									in_str = !in_str
+								} else if !in_str {
+									if cc == '{' || cc == '[' {
+										depth += 1
+									} else {
+										depth -= 1
+										if depth == 0 {
+											e2 = pp + 1
+											break
+										}
+										if depth < 0 {
+											return true
+										}
+									}
+								}
+							}
+						}
+						jj += 16
+					}
+					if e2 < 0 {
+						for jj < limit {
+							cc := buf[jj]
+							if cc == '\\' || cc < 0x20 {
+								return true
+							}
+							if cc == '"' {
+								in_str = !in_str
+							} else if !in_str {
+								if cc == '{' || cc == '[' {
+									depth += 1
+								} else if cc == '}' || cc == ']' {
+									depth -= 1
+									if depth == 0 {
+										e2 = jj + 1
+										break
+									}
+									if depth < 0 {
+										return true
+									}
+								}
+							}
+							jj += 1
+						}
+					}
+					if e2 < 0 {
+						return true
+					}
+					pos = e2
+				} else if c == '[' {
+					return true // rare: let 1T handle
+				} else if c == 't' || c == 'f' || c == 'n' || c == '-' || (c >= '0' && c <= '9') {
+					jj := v
+					for jj < limit && buf[jj] != ',' && buf[jj] != '}' {
+						cc := buf[jj]
+						if cc <= ' ' || cc == 0x7f || cc == '"' || cc == '{' || cc == '[' {
+							return true
+						}
+						jj += 1
+					}
+					if jj >= limit || jj == v {
+						return true
+					}
+					pos = jj
+				} else {
+					return true
+				}
+			}
+			if pos >= limit {
+				return true
+			}
+			if buf[pos] == ',' {
+				pos += 1
+				continue
+			}
+			if buf[pos] == '}' {
+				pos += 1
+				break
+			}
+			return true
+		}
+		if !have_bk || pos >= limit || buf[pos] != '\n' {
+			return true
+		}
+		counts[bk] += 1
+		pos += 1
+	}
+	return false
+}
+
+// Reads 64 KiB line-aligned pread chunks over [w.start, w.end) with
+// carry-over of the trailing partial line, like count_process_range.
+group_process_range :: proc(w: ^Par_Worker) {
+	if len(w.names) != 1 {
+		w.bailed = true
+		return
+	}
+	want := w.names[0]
+	want_ptr: [^]u8 = raw_data(want)
+	carry := 0
+	offset := w.start
+	for offset < w.end {
+		wantn := min(i64(STREAM_CHUNK - carry), w.end - offset)
+		n := posix.pread(w.fd, raw_data(w.buf[carry:]), uint(wantn), posix.off_t(offset))
+		if n <= 0 {
+			w.bailed = true
+			return
+		}
+		offset += i64(n)
+		total := carry + int(n)
+		final := offset >= w.end
+		limit := total
+		if final {
+			if total > 0 && w.buf[total - 1] != '\n' {
+				if total >= STREAM_CHUNK {
+					w.bailed = true
+					return
+				}
+				w.buf[total] = '\n'
+				limit = total + 1
+			}
+		} else {
+			for limit > 0 && w.buf[limit - 1] != '\n' {
+				limit -= 1
+			}
+			if limit == 0 {
+				if total >= STREAM_CHUNK {
+					w.bailed = true
+					return
+				}
+				carry = total
+				continue
+			}
+		}
+		if group_chunk_leaf(raw_data(w.buf[:]), limit, want_ptr, len(want), &w.counts) {
+			w.bailed = true
+			return
+		}
+		if !final {
+			carry = total - limit
+			if carry > 0 {
+				copy(w.buf[:carry], w.buf[limit:total])
+			}
+		}
+	}
+}
+
+// Single-pass 0-call leaf kernel for par_batched_all MODE_UPDATE&&mul2.
+// status: 0 = chunk done (next_pos == limit), 1 = out buffer needs grow at
+// next_pos (the line starting there), 2 = bail at next_pos (batch-level
+// fallback in par_batched_all handles it). No recursion, no bl calls:
+// canonical verification, nested-object verification (1 level) and the
+// mul2 decimal doubling are all inline.
+update_mul2_chunk_leaf :: proc(buf: [^]u8, limit: int, want: [^]u8, want_len: int, out_ptr: [^]u8, out_cap: int, out_n_ptr: ^int) -> (next_pos: int, status: int) #no_bounds_check {
+	v_q: #simd[16]u8 = '"'
+	v_s: #simd[16]u8 = '\\'
+	v_d: #simd[16]u8 = 0x7f
+	v_top: #simd[16]u8 = 0xe0
+	v_zero: #simd[16]u8 = 0
+	w0: u8 = want_len > 0 ? want[0] : u8(0)
+	pos := 0
+	for pos < limit {
+		line_start := pos
+		if buf[pos] == '\n' {
+			pos += 1
+			continue
+		}
+		if buf[pos] != '{' {
+			return line_start, 2
+		}
+		val_s := -1
+		val_e := -1
+		keys_off: [16]int
+		keys_len: [16]int
+		nkeys := 0
+		bloom: u64 = 0
+		pos += 1
+		if pos < limit && buf[pos] == '}' {
+			return line_start, 2
+		}
+		for {
+			if pos >= limit || buf[pos] != '"' {
+				return line_start, 2
+			}
+			ks := pos + 1
+			j := ks
+			for j < limit {
+				c := buf[j]
+				if c == '"' {
+					break
+				}
+				if c == '\\' || c < 0x20 || c == 0x7f {
+					return line_start, 2
+				}
+				j += 1
+			}
+			if j >= limit || j + 1 >= limit || buf[j + 1] != ':' {
+				return line_start, 2
+			}
+			klen := j - ks
+			k0: u8 = klen > 0 ? buf[ks] : u8(0)
+			klast: u8 = klen > 0 ? buf[j - 1] : u8(0)
+			bit := u64(1) << ((u64(klen) * 31 + u64(k0) * 17 + u64(klast)) & 63)
+			if (bloom & bit) != 0 {
+				for t in 0 ..< nkeys {
+					if keys_len[t] == klen && raw_bytes_eq(&buf[keys_off[t]], &buf[ks], klen) {
+						return line_start, 2 // duplicate key
+					}
+				}
+			}
+			if nkeys >= 16 {
+				return line_start, 2
+			}
+			bloom |= bit
+			keys_off[nkeys] = ks
+			keys_len[nkeys] = klen
+			nkeys += 1
+			is_want := klen == want_len && (want_len == 0 || buf[ks] == w0) && raw_bytes_eq(&buf[ks], want, want_len)
+			v := j + 2
+			if v >= limit {
+				return line_start, 2
+			}
+			e := -1
+			vc := buf[v]
+			if vc == '"' {
+				jj := v + 1
+				for jj + 16 <= limit {
+					vv := intrinsics.unaligned_load((^#simd[16]u8)(&buf[jj]))
+					hits := simd.bit_or(simd.bit_or(simd.lanes_eq(vv, v_q), simd.lanes_eq(vv, v_s)), simd.bit_or(simd.lanes_eq(vv, v_d), simd.lanes_eq(simd.bit_and(vv, v_top), v_zero)))
+					lo_s, hi_s := hit_masks(hits)
+					hit_at := -1
+					if lo_s != 0 {
+						hit_at = jj + int(intrinsics.count_trailing_zeros(lo_s) >> 3)
+					} else if hi_s != 0 {
+						hit_at = jj + 8 + int(intrinsics.count_trailing_zeros(hi_s) >> 3)
+					}
+					if hit_at < 0 {
+						jj += 16
+						continue
+					}
+					if buf[hit_at] != '"' {
+						return line_start, 2
+					}
+					e = hit_at + 1
+					break
+				}
+				if e < 0 {
+					for jj < limit {
+						cc := buf[jj]
+						if cc == '"' {
+							e = jj + 1
+							break
+						}
+						if cc == '\\' || cc == 0x7f || cc < 0x20 {
+							return line_start, 2
+						}
+						jj += 1
+					}
+					if e < 0 {
+						return line_start, 2
+					}
+				}
+			} else if vc == '{' {
+				{
+					nkeys2 := 0
+					keys2_off: [16]int
+					keys2_len: [16]int
+					bloom2: u64 = 0
+					jj := v + 1
+					if jj < limit && buf[jj] == '}' {
+						e = jj + 1
+					} else {
+						for e < 0 {
+							if jj >= limit || buf[jj] != '"' {
+								return line_start, 2
+							}
+							ks2 := jj + 1
+							j2 := ks2
+							for j2 < limit {
+								c2 := buf[j2]
+								if c2 == '"' {
+									break
+								}
+								if c2 == '\\' || c2 < 0x20 || c2 == 0x7f {
+									return line_start, 2
+								}
+								j2 += 1
+							}
+							if j2 >= limit || j2 + 1 >= limit || buf[j2 + 1] != ':' {
+								return line_start, 2
+							}
+							klen2 := j2 - ks2
+							k02: u8 = klen2 > 0 ? buf[ks2] : u8(0)
+							klast2: u8 = klen2 > 0 ? buf[j2 - 1] : u8(0)
+							bit2 := u64(1) << ((u64(klen2) * 31 + u64(k02) * 17 + u64(klast2)) & 63)
+							if (bloom2 & bit2) != 0 {
+								for t2 in 0 ..< nkeys2 {
+									if keys2_len[t2] == klen2 && raw_bytes_eq(&buf[keys2_off[t2]], &buf[ks2], klen2) {
+										return line_start, 2
+									}
+								}
+							}
+							if nkeys2 >= 16 {
+								return line_start, 2
+							}
+							bloom2 |= bit2
+							keys2_off[nkeys2] = ks2
+							keys2_len[nkeys2] = klen2
+							nkeys2 += 1
+							v2 := j2 + 2
+							if v2 >= limit {
+								return line_start, 2
+							}
+							e2 := -1
+							vc2 := buf[v2]
+							if vc2 == '"' {
+								j3 := v2 + 1
+								for j3 + 16 <= limit {
+									vv := intrinsics.unaligned_load((^#simd[16]u8)(&buf[j3]))
+									hits := simd.bit_or(simd.bit_or(simd.lanes_eq(vv, v_q), simd.lanes_eq(vv, v_s)), simd.bit_or(simd.lanes_eq(vv, v_d), simd.lanes_eq(simd.bit_and(vv, v_top), v_zero)))
+									lo_s, hi_s := hit_masks(hits)
+									hit_at := -1
+									if lo_s != 0 {
+										hit_at = j3 + int(intrinsics.count_trailing_zeros(lo_s) >> 3)
+									} else if hi_s != 0 {
+										hit_at = j3 + 8 + int(intrinsics.count_trailing_zeros(hi_s) >> 3)
+									}
+									if hit_at < 0 {
+										j3 += 16
+										continue
+									}
+									if buf[hit_at] != '"' {
+										return line_start, 2
+									}
+									e2 = hit_at + 1
+									break
+								}
+								if e2 < 0 {
+									for j3 < limit {
+										cc := buf[j3]
+										if cc == '"' {
+											e2 = j3 + 1
+											break
+										}
+										if cc == '\\' || cc == 0x7f || cc < 0x20 {
+											return line_start, 2
+										}
+										j3 += 1
+									}
+									if e2 < 0 {
+										return line_start, 2
+									}
+								}
+							} else if vc2 == 't' {
+								if !(v2 + 4 <= limit && raw_bytes_eq(&buf[v2], raw_data(string("true")), 4)) {
+									return line_start, 2
+								}
+								e2 = v2 + 4
+							} else if vc2 == 'f' {
+								if !(v2 + 5 <= limit && raw_bytes_eq(&buf[v2], raw_data(string("false")), 5)) {
+									return line_start, 2
+								}
+								e2 = v2 + 5
+							} else if vc2 == 'n' {
+								if !(v2 + 4 <= limit && raw_bytes_eq(&buf[v2], raw_data(string("null")), 4)) {
+									return line_start, 2
+								}
+								e2 = v2 + 4
+							} else if vc2 == '-' || (vc2 >= '0' && vc2 <= '9') {
+								j3 := v2
+								if buf[j3] == '-' {
+									j3 += 1
+								}
+								istart := j3
+								for j3 < limit && buf[j3] >= '0' && buf[j3] <= '9' {
+									j3 += 1
+								}
+								if j3 == istart {
+									return line_start, 2
+								}
+								if j3 - istart > 1 && buf[istart] == '0' {
+									return line_start, 2
+								}
+								if j3 < limit && buf[j3] == '.' {
+									j3 += 1
+									fstart := j3
+									for j3 < limit && buf[j3] >= '0' && buf[j3] <= '9' {
+										j3 += 1
+									}
+									if j3 == fstart {
+										return line_start, 2
+									}
+								}
+								if j3 < limit && (buf[j3] == 'e' || buf[j3] == 'E') {
+									return line_start, 2
+								}
+								e2 = j3
+							} else {
+								return line_start, 2 // depth >= 2, '[' or junk
+							}
+							jj = e2
+							if jj >= limit {
+								return line_start, 2
+							}
+							if buf[jj] == ',' {
+								jj += 1
+								continue
+							}
+							if buf[jj] == '}' {
+								e = jj + 1
+								break
+							}
+							return line_start, 2
+						}
+					}
+				}
+			} else if vc == 't' {
+				if !(v + 4 <= limit && raw_bytes_eq(&buf[v], raw_data(string("true")), 4)) {
+					return line_start, 2
+				}
+				e = v + 4
+			} else if vc == 'f' {
+				if !(v + 5 <= limit && raw_bytes_eq(&buf[v], raw_data(string("false")), 5)) {
+					return line_start, 2
+				}
+				e = v + 5
+			} else if vc == 'n' {
+				if !(v + 4 <= limit && raw_bytes_eq(&buf[v], raw_data(string("null")), 4)) {
+					return line_start, 2
+				}
+				e = v + 4
+			} else if vc == '-' || (vc >= '0' && vc <= '9') {
+				jj := v
+				if buf[jj] == '-' {
+					jj += 1
+				}
+				istart := jj
+				for jj < limit && buf[jj] >= '0' && buf[jj] <= '9' {
+					jj += 1
+				}
+				if jj == istart {
+					return line_start, 2
+				}
+				if jj - istart > 1 && buf[istart] == '0' {
+					return line_start, 2
+				}
+				if jj < limit && buf[jj] == '.' {
+					jj += 1
+					fstart := jj
+					for jj < limit && buf[jj] >= '0' && buf[jj] <= '9' {
+						jj += 1
+					}
+					if jj == fstart {
+						return line_start, 2
+					}
+				}
+				if jj < limit && (buf[jj] == 'e' || buf[jj] == 'E') {
+					return line_start, 2
+				}
+				e = jj
+			} else {
+				return line_start, 2
+			}
+			if is_want {
+				val_s = v
+				val_e = e
+			}
+			pos = e
+			if pos >= limit {
+				return line_start, 2
+			}
+			if buf[pos] == ',' {
+				pos += 1
+				continue
+			}
+			if buf[pos] == '}' {
+				pos += 1
+				break
+			}
+			return line_start, 2
+		}
+		if pos >= limit || buf[pos] != '\n' || val_s < 0 {
+			return line_start, 2
+		}
+		line_end := pos + 1
+		out_n := out_n_ptr^
+		if out_n + (line_end - line_start) + 32 > out_cap {
+			return line_start, 1
+		}
+		// Inline fast_mul2_decimal over buf[val_s:val_e] into mbuf.
+		mbuf: [32]u8
+		mend := 32
+		{
+			slen := val_e - val_s
+			if slen == 0 || buf[val_s] < '0' || buf[val_s] > '9' {
+				return line_start, 2
+			}
+			if buf[val_s] == '0' && slen > 1 && buf[val_s + 1] != '.' {
+				return line_start, 2
+			}
+			u: u64 = 0
+			digits := 0
+			frac_digits := 0
+			seen_dot := false
+			for j in val_s ..< val_e {
+				c := buf[j]
+				if c == '.' {
+					if seen_dot {
+						return line_start, 2
+					}
+					seen_dot = true
+					continue
+				}
+				if c < '0' || c > '9' {
+					return line_start, 2
+				}
+				digits += 1
+				if digits > 13 {
+					return line_start, 2
+				}
+				if seen_dot {
+					frac_digits += 1
+					if frac_digits > 6 {
+						return line_start, 2
+					}
+				}
+				u = u * 10 + u64(c - '0')
+			}
+			if digits == 0 || (seen_dot && frac_digits == 0) {
+				return line_start, 2
+			}
+			frac := frac_digits
+			u <<= 1
+			for frac > 0 && u % 10 == 0 {
+				u /= 10
+				frac -= 1
+			}
+			if frac == 0 {
+				if u == 0 {
+					mend -= 1
+					mbuf[mend] = '0'
+				} else {
+					for u > 0 {
+						mend -= 1
+						mbuf[mend] = '0' + u8(u % 10)
+						u /= 10
+					}
+				}
+			} else {
+				for _ in 0 ..< frac {
+					mend -= 1
+					mbuf[mend] = '0' + u8(u % 10)
+					u /= 10
+				}
+				mend -= 1
+				mbuf[mend] = '.'
+				if u == 0 {
+					mend -= 1
+					mbuf[mend] = '0'
+				} else {
+					for u > 0 {
+						mend -= 1
+						mbuf[mend] = '0' + u8(u % 10)
+						u /= 10
+					}
+				}
+			}
+		}
+		{
+			s0 := line_start
+			for s0 + 8 <= val_s {
+				intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&buf[s0])))
+				s0 += 8
+				out_n += 8
+			}
+			for s0 < val_s {
+				out_ptr[out_n] = buf[s0]
+				s0 += 1
+				out_n += 1
+			}
+		}
+		{
+			mpos := mend
+			for mpos + 8 <= 32 {
+				intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&mbuf[mpos])))
+				mpos += 8
+				out_n += 8
+			}
+			for mpos < 32 {
+				out_ptr[out_n] = mbuf[mpos]
+				mpos += 1
+				out_n += 1
+			}
+		}
+		{
+			s0 := val_e
+			for s0 + 8 <= line_end {
+				intrinsics.unaligned_store((^u64)(&out_ptr[out_n]), intrinsics.unaligned_load((^u64)(&buf[s0])))
+				s0 += 8
+				out_n += 8
+			}
+			for s0 < line_end {
+				out_ptr[out_n] = buf[s0]
+				s0 += 1
+				out_n += 1
+			}
+		}
+		out_n_ptr^ = out_n
+		pos = line_end
+	}
+	return limit, 0
+}
+
+// Line-aligned pread caller for update_mul2_chunk_leaf (see group caller
+// for the chunk/carry pattern). Resumes at next_pos after growing w.out.
+update_mul2_process_range :: proc(w: ^Par_Worker) {
+	if w.root == nil || len(w.root.a.steps) == 0 {
+		w.bailed = true
+		return
+	}
+	want := w.root.a.steps[0].name
+	want_ptr: [^]u8 = raw_data(want)
+	rng := int(w.end - w.start)
+	want_cap := rng + rng / 8 + 1024
+	if cap(w.out) < want_cap {
+		reserve(&w.out, want_cap - len(w.out))
+	}
+	out_n := len(w.out)
+	carry := 0
+	offset := w.start
+	for offset < w.end {
+		wantn := min(i64(STREAM_CHUNK - carry), w.end - offset)
+		n := posix.pread(w.fd, raw_data(w.buf[carry:]), uint(wantn), posix.off_t(offset))
+		if n <= 0 {
+			w.bailed = true
+			return
+		}
+		offset += i64(n)
+		total := carry + int(n)
+		final := offset >= w.end
+		limit := total
+		if final {
+			if total > 0 && w.buf[total - 1] != '\n' {
+				if total >= STREAM_CHUNK {
+					w.bailed = true
+					return
+				}
+				w.buf[total] = '\n'
+				limit = total + 1
+			}
+		} else {
+			for limit > 0 && w.buf[limit - 1] != '\n' {
+				limit -= 1
+			}
+			if limit == 0 {
+				if total >= STREAM_CHUNK {
+					w.bailed = true
+					return
+				}
+				carry = total
+				continue
+			}
+		}
+		base := 0
+		for base < limit {
+			next_rel, status := update_mul2_chunk_leaf(&w.buf[base], limit - base, want_ptr, len(want), raw_data(w.out[:]), cap(w.out), &out_n)
+			next_pos := base + next_rel
+			if status == 2 {
+				w.bailed = true
+				return
+			}
+			base = next_pos
+			if status == 1 {
+				non_zero_resize(&w.out, out_n)
+				reserve(&w.out, cap(w.out) + (64 << 10))
+			}
+		}
+		non_zero_resize(&w.out, out_n)
+		if !final {
+			carry = total - limit
+			if carry > 0 {
+				copy(w.buf[:carry], w.buf[limit:total])
+			}
+		}
+	}
+}
+
 par_thread :: proc(data: rawptr) {
 	w := cast(^Par_Worker)data
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
@@ -1584,7 +2443,7 @@ count_thread :: proc(data: rawptr) {
 
 group_thread :: proc(data: rawptr) {
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
-	par_process_range(cast(^Par_Worker)data)
+	group_process_range(cast(^Par_Worker)data)
 }
 
 // One-shot 4-way count over [0, size). ok=false means fall back to 1T.
@@ -1650,7 +2509,7 @@ par_group_all :: proc(fd: posix.FD, size: i64, names: []string, out_counts: ^[10
 		threads[nspawn] = thread.create_and_start_with_data(rawptr(&workers[i]), group_thread)
 		nspawn += 1
 	}
-	par_process_range(&workers[0])
+	group_process_range(&workers[0])
 	for i in 0 ..< nspawn {
 		thread.join(threads[i])
 		thread.destroy(threads[i])
@@ -1873,7 +2732,7 @@ eval_cond_span :: #force_no_inline proc(span: string, cond: ^Node) -> (known, ke
 // Compact nested object: last span of `want` inside d[start..], or s=-1 when
 // absent. obj_end is the index just past the nested object's closing brace.
 // ok=false defers the whole record to the validating path.
-scan_nested_span :: proc(d: []u8, start: int, want: string) -> (s, e, obj_end: int, ok: bool) {
+scan_nested_span :: proc(d: []u8, start: int, want: string) -> (s, e, obj_end: int, ok: bool) #no_bounds_check {
 	s = -1
 	j := start + 1
 	if j < len(d) && d[j] == '}' {
@@ -1893,7 +2752,7 @@ scan_nested_span :: proc(d: []u8, start: int, want: string) -> (s, e, obj_end: i
 		if e2 < 0 {
 			return -1, -1, -1, false
 		}
-		if len(key) == len(want) && (len(key) == 0 || key[0] == want[0]) && key == want {
+		if len(key) == len(want) && (len(key) == 0 || key[0] == want[0]) && raw_bytes_eq(raw_data(key), raw_data(want), len(key)) {
 			s, e = v, e2
 		}
 		j = e2
@@ -2105,7 +2964,7 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 			key := string(d[j + 1:k - 1])
 			v := k + 1
 			e := -1
-			if skipped_after_false && v < len(d) && p[v] == '{' && key != cwant {
+			if skipped_after_false && v < len(d) && p[v] == '{' && !(len(key) == cwant_len && raw_bytes_eq(raw_data(key), raw_data(cwant), len(key))) {
 				e = fast_skip_obj_flat(d, v)
 			} else {
 				e = fast_skip_val(d, v, false)
@@ -2113,7 +2972,7 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 			if e < 0 {
 				return false
 			}
-			if cwant_len == len(key) && (len(key) == 0 || key[0] == cwant0) && key == cwant {
+			if cwant_len == len(key) && (len(key) == 0 || key[0] == cwant0) && raw_bytes_eq(raw_data(key), raw_data(cwant), len(key)) {
 				val := string(d[v:e])
 				cond_set = true
 				cond_top = val
@@ -2160,7 +3019,7 @@ select_try :: proc(d: []u8, sp: ^Select_Plan, sel: ^Select_Scratch, out: ^[dynam
 				if slot != 0 {
 					for i in lo_i ..< hi_i {
 						want := sp.out_first[i]
-						if len(want) != len(key) || !(len(key) == 0 || key[0] == want[0]) || key != want {
+						if len(want) != len(key) || !(len(key) == 0 || key[0] == want[0]) || !raw_bytes_eq(raw_data(key), raw_data(want), len(key)) {
 							continue
 						}
 						if sp.out_nsteps[i] == 1 {
