@@ -1,0 +1,3072 @@
+package main
+
+import "base:intrinsics"
+import "core:c"
+import "core:os"
+import "core:simd"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+
+// ---------------------------------------------------------------------------
+// Buffered output (64 KiB, posix.write)
+// ---------------------------------------------------------------------------
+
+Out :: struct {
+	buf: [64 * 1024]u8,
+	n:   int,
+}
+
+g_out: Out
+
+out_flush :: proc() {
+	if g_out.n == 0 { return }
+	written := 0
+	for written < g_out.n {
+		nw := posix.write(posix.STDOUT_FILENO, raw_data(g_out.buf[written:g_out.n]), c.size_t(g_out.n - written))
+		if nw <= 0 {
+			write_stderr("oawk: write error\n")
+			os.exit(2)
+		}
+		written += int(nw)
+	}
+	g_out.n = 0
+}
+
+out_write :: proc(data: []u8) {
+	d := data
+	for len(d) > 0 {
+		if g_out.n == len(g_out.buf) { out_flush() }
+		room := len(g_out.buf) - g_out.n
+		take := len(d)
+		if take > room { take = room }
+		copy(g_out.buf[g_out.n:g_out.n + take], d[:take])
+		g_out.n += take
+		d = d[take:]
+	}
+}
+
+out_str :: proc(s: string) {
+	out_write(transmute([]u8)s)
+}
+
+out_byte :: proc(b: u8) {
+	if g_out.n == len(g_out.buf) { out_flush() }
+	g_out.buf[g_out.n] = b
+	g_out.n += 1
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+ValKind :: enum { Num, Str, NumStr }
+
+Value :: struct {
+	kind:   ValKind,
+	i:      i64,
+	f:      f64,
+	is_int: bool,
+	s:      string,
+}
+
+v_num_i :: proc(i: i64) -> Value { return Value{kind = .Num, i = i, f = f64(i), is_int = true} }
+v_num_f :: proc(f: f64) -> Value { return Value{kind = .Num, f = f, is_int = false} }
+v_str :: proc(s: string) -> Value { return Value{kind = .Str, s = s} }
+
+parse_fast_i64 :: proc(s: string) -> (i64, bool) {
+	if len(s) == 0 { return 0, false }
+	i := 0
+	neg := false
+	if s[0] == '+' || s[0] == '-' {
+		neg = s[0] == '-'
+		i = 1
+		if len(s) == 1 { return 0, false }
+	}
+	limit: u64 = 9223372036854775808 if neg else 9223372036854775807
+	v: u64 = 0
+	for ; i < len(s); i += 1 {
+		c := s[i]
+		if c < '0' || c > '9' { return 0, false }
+		d := u64(c - '0')
+		if v > (limit - d) / 10 { return 0, false }
+		v = v * 10 + d
+	}
+	if neg { return transmute(i64)(~v + 1), true }
+	return i64(v), true
+}
+
+float_chars_ok :: proc(s: string) -> bool {
+	digit := false
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c >= '0' && c <= '9' { digit = true }
+		else if c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {}
+		else { return false }
+	}
+	return digit
+}
+
+// Returns (f, i, is_int, ok).
+parse_num_string :: proc(s: string) -> (f64, i64, bool, bool) {
+	if iv, ok := parse_fast_i64(s); ok { return f64(iv), iv, true, true }
+	if !float_chars_ok(s) { return 0, 0, false, false }
+	fv, ok := strconv.parse_f64(s)
+	if !ok { return 0, 0, false, false }
+	return fv, i64(fv), false, true
+}
+
+v_field :: proc(s: string) -> Value {
+	_, _, _, ok := parse_num_string(s)
+	if ok { return Value{kind = .NumStr, s = s} }
+	return Value{kind = .Str, s = s}
+}
+
+val_f64 :: proc(v: Value) -> f64 {
+	switch v.kind {
+	case .Num:
+		if v.is_int { return f64(v.i) }
+		return v.f
+	case .Str, .NumStr:
+		f, _, _, ok := parse_num_string(v.s)
+		if ok { return f }
+		return 0
+	}
+	return 0
+}
+
+val_i64 :: proc(v: Value) -> i64 {
+	if v.kind == .Num && v.is_int { return v.i }
+	return i64(val_f64(v))
+}
+
+val_is_int :: proc(v: Value) -> bool {
+	switch v.kind {
+	case .Num:
+		return v.is_int
+	case .Str, .NumStr:
+		_, _, is_int, ok := parse_num_string(v.s)
+		return ok && is_int
+	}
+	return false
+}
+
+truthy :: proc(v: Value) -> bool {
+	switch v.kind {
+	case .Num:
+		if v.is_int { return v.i != 0 }
+		return v.f != 0
+	case .Str:
+		return len(v.s) > 0
+	case .NumStr:
+		f, _, is_int, ok := parse_num_string(v.s)
+		if ok {
+			if is_int { return i64(f) != 0 }
+			return f != 0
+		}
+		return len(v.s) > 0
+	}
+	return false
+}
+
+g_fmt: [4][64]u8
+
+strip_plus :: proc(s: string) -> string {
+	if len(s) > 0 && s[0] == '+' { return s[1:] }
+	return s
+}
+
+val_str_slot :: proc(v: Value, slot: int) -> string {
+	switch v.kind {
+	case .Str, .NumStr:
+		return v.s
+	case .Num:
+		buf := g_fmt[slot & 3][:]
+		if v.is_int {
+			return strip_plus(strconv.write_int(buf, v.i, 10))
+		}
+		f := v.f
+		if f == 0 && transmute(u64)f == (u64(1) << 63) {
+			buf[0] = '-'
+			buf[1] = '0'
+			return string(buf[:2])
+		}
+		if f == f64(i64(f)) && f < 9.0e15 && f > -9.0e15 {
+			return strip_plus(strconv.write_int(buf, i64(f), 10))
+		}
+		return strip_plus(strconv.write_float(buf, f, 'g', 6, 64))
+	}
+	return ""
+}
+
+val_str :: proc(v: Value) -> string { return val_str_slot(v, 0) }
+
+numeric_operand :: proc(v: Value) -> (f: f64, i: i64, is_int: bool, ok: bool) {
+	switch v.kind {
+	case .Num:
+		if v.is_int { return f64(v.i), v.i, true, true }
+		return v.f, i64(v.f), false, true
+	case .NumStr:
+		return parse_num_string(v.s)
+	case .Str:
+		return 0, 0, false, false
+	}
+	return 0, 0, false, false
+}
+
+cmp_values :: proc(a: Value, b: Value) -> int {
+	af, ai, aint, aok := numeric_operand(a)
+	bf, bi, bint, bok := numeric_operand(b)
+	if aok && bok {
+		if aint && bint {
+			if ai < bi { return -1 }
+			if ai > bi { return 1 }
+			return 0
+		}
+		if af < bf { return -1 }
+		if af > bf { return 1 }
+		return 0
+	}
+	return strings.compare(val_str_slot(a, 0), val_str_slot(b, 1))
+}
+
+write_stderr :: proc(s: string) {
+	_ = posix.write(posix.STDERR_FILENO, raw_data(transmute([]u8)s), c.size_t(len(s)))
+}
+
+// ---------------------------------------------------------------------------
+// SIMD byte scanning (NEON on ARM64 via #simd[16]u8)
+// ---------------------------------------------------------------------------
+
+simd_vec :: proc(b: u8) -> #simd[16]u8 {
+	arr: [16]u8
+	for &x in arr { x = b }
+	return transmute(#simd[16]u8)arr
+}
+
+// Find needle in data[from:to]; returns index or -1.
+find_byte_vec :: proc(data: []u8, from: int, to: int, vec: #simd[16]u8, needle: u8) -> int {
+	i := from
+	for i + 16 <= to {
+		v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(data[i:])))
+		eq := simd.lanes_eq(v, vec)
+		if simd.reduce_or(eq) != 0 {
+			for j := 0; j < 16; j += 1 {
+				if data[i + j] == needle { return i + j }
+			}
+		}
+		i += 16
+	}
+	for ; i < to; i += 1 {
+		if data[i] == needle { return i }
+	}
+	return -1
+}
+
+find_byte :: proc(data: []u8, from: int, needle: u8) -> int {
+	return find_byte_vec(data, from, len(data), simd_vec(needle), needle)
+}
+
+// Find whichever of needle1/needle2 occurs first in data[from:to].
+// Returns (index, which) with which 1 or 2, or (-1, 0).
+find2_vec :: proc(data: []u8, from: int, to: int, vec1: #simd[16]u8, n1: u8, vec2: #simd[16]u8, n2: u8) -> (int, int) {
+	i := from
+	for i + 16 <= to {
+		v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(data[i:])))
+		eq1 := simd.lanes_eq(v, vec1)
+		eq2 := simd.lanes_eq(v, vec2)
+		if simd.reduce_or(simd.bit_or(eq1, eq2)) != 0 {
+			for j := 0; j < 16; j += 1 {
+				if data[i + j] == n1 { return i + j, 1 }
+				if data[i + j] == n2 { return i + j, 2 }
+			}
+		}
+		i += 16
+	}
+	for ; i < to; i += 1 {
+		if data[i] == n1 { return i, 1 }
+		if data[i] == n2 { return i, 2 }
+	}
+	return -1, 0
+}
+
+// Extract 1-based field k from line data[ls:le] split on single-byte fs.
+// Returns (start, end, ok).
+extract_field :: proc(data: []u8, ls: int, le: int, fs_vec: #simd[16]u8, fs: u8, k: int) -> (int, int, bool) {
+	if k == 0 { return ls, le, true }
+	cur := ls
+	start := ls
+	for f := 1; f < k; f += 1 {
+		idx := find_byte_vec(data, cur, le, fs_vec, fs)
+		if idx < 0 { return 0, 0, false }
+		start = idx + 1
+		cur = idx + 1
+	}
+	end := find_byte_vec(data, start, le, fs_vec, fs)
+	if end < 0 { end = le }
+	return start, end, true
+}
+
+// ---------------------------------------------------------------------------
+// String sort (quicksort, avoids stdlib sort flavour differences)
+// ---------------------------------------------------------------------------
+
+sort_strings :: proc(a: []string) {
+	if len(a) < 2 { return }
+	qs_strings(a, 0, len(a) - 1)
+}
+
+qs_strings :: proc(a: []string, lo: int, hi: int) {
+	if lo >= hi { return }
+	pivot := a[(lo + hi) / 2]
+	i := lo
+	j := hi
+	for i <= j {
+		for strings.compare(a[i], pivot) < 0 { i += 1 }
+		for strings.compare(a[j], pivot) > 0 { j -= 1 }
+		if i <= j {
+			tmp := a[i]
+			a[i] = a[j]
+			a[j] = tmp
+			i += 1
+			j -= 1
+		}
+	}
+	if lo < j { qs_strings(a, lo, j) }
+	if i < hi { qs_strings(a, i, hi) }
+}
+
+// ---------------------------------------------------------------------------
+// Flat open-addressed string -> i64 map (freq fast path)
+// ---------------------------------------------------------------------------
+
+FlatMap :: struct {
+	keys:  []string,
+	vals:  []i64,
+	used:  []bool,
+	cap:   int,
+	count: int,
+}
+
+fm_hash :: proc(s: string) -> u64 {
+	h: u64 = 1469598103934665603
+	for i := 0; i < len(s); i += 1 {
+		h ~= u64(s[i])
+		h *= 1099511628211
+	}
+	// murmur-style finalizer for low-bit quality
+	h ~= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ~= h >> 33
+	return h
+}
+
+fm_init :: proc(cap_pow2: int) -> FlatMap {
+	return FlatMap{
+		keys = make([]string, cap_pow2),
+		vals = make([]i64, cap_pow2),
+		used = make([]bool, cap_pow2),
+		cap = cap_pow2,
+	}
+}
+
+fm_grow :: proc(fm: ^FlatMap) {
+	old_keys := fm.keys
+	old_vals := fm.vals
+	old_used := fm.used
+	old_cap := fm.cap
+	new_cap := old_cap * 2
+	fm.keys = make([]string, new_cap)
+	fm.vals = make([]i64, new_cap)
+	fm.used = make([]bool, new_cap)
+	fm.cap = new_cap
+	mask := u64(new_cap - 1)
+	for idx := 0; idx < old_cap; idx += 1 {
+		if !old_used[idx] { continue }
+		k := old_keys[idx]
+		pos := fm_hash(k) & mask
+		for fm.used[pos] { pos = (pos + 1) & mask }
+		fm.used[pos] = true
+		fm.keys[pos] = k
+		fm.vals[pos] = old_vals[idx]
+	}
+}
+
+fm_inc :: proc(fm: ^FlatMap, key: string) {
+	if fm.count * 10 > fm.cap * 7 { fm_grow(fm) }
+	mask := u64(fm.cap - 1)
+	pos := fm_hash(key) & mask
+	for {
+		if !fm.used[pos] {
+			fm.used[pos] = true
+			// Clone only on first insert: stream buffers are overwritten.
+			fm.keys[pos] = strings.clone(key) if len(key) > 0 else ""
+			fm.vals[pos] = 1
+			fm.count += 1
+			return
+		}
+		if fm.keys[pos] == key {
+			fm.vals[pos] += 1
+			return
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+TokKind :: enum {
+	EOF, NL, IDENT, NUMBER, STRING, REGEX,
+	LBRACE, RBRACE, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, SEMI, DOLLAR,
+	PLUS, MINUS, STAR, SLASH, PERCENT,
+	ASSIGN, PLUSEQ, MINUSEQ, STARTEQ, SLASHEQ, PERCENTEQ,
+	EQ, NE, LT, LE, GT, GE, AND, OR, NOT, INC, DEC, TILDE, NOTTILDE,
+}
+
+Token :: struct {
+	kind: TokKind,
+	text: string,
+}
+
+Lexer :: struct {
+	src:           string,
+	pos:           int,
+	prev_operand:  bool,
+}
+
+lex_panic :: proc(msg: string) {
+	write_stderr("oawk: ")
+	write_stderr(msg)
+	write_stderr("\n")
+	os.exit(2)
+}
+
+is_digit :: proc(c: u8) -> bool { return c >= '0' && c <= '9' }
+is_alpha :: proc(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+is_alnum :: proc(c: u8) -> bool { return is_alpha(c) || is_digit(c) }
+
+set_tok :: proc(lx: ^Lexer, kind: TokKind, text: string) -> Token {
+	#partial switch kind {
+	case .IDENT, .NUMBER, .STRING, .REGEX, .RPAREN, .RBRACKET, .INC, .DEC:
+		lx.prev_operand = true
+	case:
+		lx.prev_operand = false
+	}
+	return Token{kind = kind, text = text}
+}
+
+unescape_char :: proc(c: u8) -> u8 {
+	switch c {
+	case 'n': return '\n'
+	case 't': return '\t'
+	case 'r': return '\r'
+	case 'b': return '\b'
+	case 'f': return '\f'
+	case 'v': return '\v'
+	case 'a': return '\a'
+	}
+	return c
+}
+
+hex_val :: proc(c: u8) -> u8 {
+	if c >= '0' && c <= '9' { return c - '0' }
+	if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+	if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+	return 0
+}
+
+lexer_next :: proc(lx: ^Lexer) -> Token {
+	src := lx.src
+	for {
+		if lx.pos >= len(src) { return set_tok(lx, .EOF, "") }
+		c := src[lx.pos]
+		if c == ' ' || c == '\t' || c == '\r' {
+			lx.pos += 1
+			continue
+		}
+		if c == '#' {
+			for lx.pos < len(src) && src[lx.pos] != '\n' { lx.pos += 1 }
+			continue
+		}
+		break
+	}
+	c := src[lx.pos]
+
+	if c == '\n' {
+		lx.pos += 1
+		return set_tok(lx, .NL, "")
+	}
+
+	// Identifier / keyword.
+	if is_alpha(c) {
+		start := lx.pos
+		for lx.pos < len(src) && is_alnum(src[lx.pos]) { lx.pos += 1 }
+		return set_tok(lx, .IDENT, src[start:lx.pos])
+	}
+
+	// Number.
+	if is_digit(c) || (c == '.' && lx.pos + 1 < len(src) && is_digit(src[lx.pos + 1])) {
+		start := lx.pos
+		for lx.pos < len(src) && is_digit(src[lx.pos]) { lx.pos += 1 }
+		if lx.pos < len(src) && src[lx.pos] == '.' {
+			lx.pos += 1
+			for lx.pos < len(src) && is_digit(src[lx.pos]) { lx.pos += 1 }
+		}
+		if lx.pos < len(src) && (src[lx.pos] == 'e' || src[lx.pos] == 'E') {
+			save := lx.pos
+			lx.pos += 1
+			if lx.pos < len(src) && (src[lx.pos] == '+' || src[lx.pos] == '-') { lx.pos += 1 }
+			if lx.pos < len(src) && is_digit(src[lx.pos]) {
+				for lx.pos < len(src) && is_digit(src[lx.pos]) { lx.pos += 1 }
+			} else {
+				lx.pos = save
+			}
+		}
+		return set_tok(lx, .NUMBER, src[start:lx.pos])
+	}
+
+	// String literal (decoded).
+	if c == '"' {
+		lx.pos += 1
+		buf := make([dynamic]u8, 0, 16)
+		for lx.pos < len(src) {
+			ch := src[lx.pos]
+			lx.pos += 1
+			if ch == '"' { break }
+			if ch == '\\' && lx.pos < len(src) {
+				e := src[lx.pos]
+				lx.pos += 1
+				if e == 'x' && lx.pos + 1 < len(src) + 0 && lx.pos + 1 < len(src) {
+					append(&buf, hex_val(src[lx.pos]) * 16 + hex_val(src[lx.pos + 1]))
+					lx.pos += 2
+				} else if e >= '0' && e <= '7' {
+					v := u16(e - '0')
+					for k := 0; k < 2 && lx.pos < len(src) && src[lx.pos] >= '0' && src[lx.pos] <= '7'; k += 1 {
+						v = v * 8 + u16(src[lx.pos] - '0')
+						lx.pos += 1
+					}
+					append(&buf, u8(v))
+				} else {
+					append(&buf, unescape_char(e))
+				}
+			} else {
+				append(&buf, ch)
+			}
+		}
+		return set_tok(lx, .STRING, string(buf[:]))
+	}
+
+	// Regex literal vs division.
+	if c == '/' && !lx.prev_operand {
+		lx.pos += 1
+		start := lx.pos
+		in_class := false
+		for lx.pos < len(src) {
+			ch := src[lx.pos]
+			if ch == '\\' && lx.pos + 1 < len(src) {
+				lx.pos += 2
+				continue
+			}
+			if ch == '[' { in_class = true }
+			if ch == ']' { in_class = false }
+			if ch == '/' && !in_class { break }
+			if ch == '\n' { break }
+			lx.pos += 1
+		}
+		text := src[start:lx.pos]
+		if lx.pos < len(src) && src[lx.pos] == '/' { lx.pos += 1 }
+		return set_tok(lx, .REGEX, text)
+	}
+
+	// Symbols.
+	lx.pos += 1
+	switch c {
+	case '{': return set_tok(lx, .LBRACE, "")
+	case '}': return set_tok(lx, .RBRACE, "")
+	case '(': return set_tok(lx, .LPAREN, "")
+	case ')': return set_tok(lx, .RPAREN, "")
+	case '[': return set_tok(lx, .LBRACKET, "")
+	case ']': return set_tok(lx, .RBRACKET, "")
+	case ',': return set_tok(lx, .COMMA, "")
+	case ';': return set_tok(lx, .SEMI, "")
+	case '$': return set_tok(lx, .DOLLAR, "")
+	case '~': return set_tok(lx, .TILDE, "")
+	case '%':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .PERCENTEQ, "") }
+		return set_tok(lx, .PERCENT, "")
+	case '*':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .STARTEQ, "") }
+		return set_tok(lx, .STAR, "")
+	case '/':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .SLASHEQ, "") }
+		return set_tok(lx, .SLASH, "")
+	case '+':
+		if lx.pos < len(src) && src[lx.pos] == '+' { lx.pos += 1; return set_tok(lx, .INC, "") }
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .PLUSEQ, "") }
+		return set_tok(lx, .PLUS, "")
+	case '-':
+		if lx.pos < len(src) && src[lx.pos] == '-' { lx.pos += 1; return set_tok(lx, .DEC, "") }
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .MINUSEQ, "") }
+		return set_tok(lx, .MINUS, "")
+	case '=':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .EQ, "") }
+		return set_tok(lx, .ASSIGN, "")
+	case '!':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .NE, "") }
+		if lx.pos < len(src) && src[lx.pos] == '~' { lx.pos += 1; return set_tok(lx, .NOTTILDE, "") }
+		return set_tok(lx, .NOT, "")
+	case '<':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .LE, "") }
+		return set_tok(lx, .LT, "")
+	case '>':
+		if lx.pos < len(src) && src[lx.pos] == '=' { lx.pos += 1; return set_tok(lx, .GE, "") }
+		return set_tok(lx, .GT, "")
+	case '&':
+		if lx.pos < len(src) && src[lx.pos] == '&' { lx.pos += 1; return set_tok(lx, .AND, "") }
+	case '|':
+		if lx.pos < len(src) && src[lx.pos] == '|' { lx.pos += 1; return set_tok(lx, .OR, "") }
+	}
+	lex_panic("oawk: syntax error: unexpected character")
+	return set_tok(lx, .EOF, "")
+}
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+ExprKind :: enum { NUM, STR, REGEX, VAR, FIELD_CONST, FIELD_DYN, INDEX, BINARY, UNARY, ASSIGN, CALL }
+BinOp :: enum { ADD, SUB, MUL, DIV, MOD, EQ, NE, LT, LE, GT, GE, AND, OR, MATCH, NOTMATCH }
+UnaryOp :: enum { NEG, POS, NOT, PREINC, PREDEC, POSTINC, POSTDEC }
+AssignOp :: enum { EQ, ADD, SUB, MUL, DIV, MOD }
+
+Expr :: struct {
+	kind:      ExprKind,
+	num_f:     f64,
+	num_i:     i64,
+	is_int:    bool,
+	str:       string,
+	name:      string,
+	field_idx: int,
+	op:        BinOp,
+	uop:       UnaryOp,
+	aop:       AssignOp,
+	left:      ^Expr,
+	right:     ^Expr,
+	index:     ^Expr,
+	args:      [dynamic]^Expr,
+}
+
+StmtKind :: enum { BLOCK, EXPR, IF, WHILE, FOR_IN, PRINT, BREAK, CONTINUE, NEXT }
+
+Stmt :: struct {
+	kind:     StmtKind,
+	stmts:    [dynamic]^Stmt,
+	expr:     ^Expr,
+	cond:     ^Expr,
+	then_s:   ^Stmt,
+	else_s:   ^Stmt,
+	body:     ^Stmt,
+	args:     [dynamic]^Expr,
+	var_name: string,
+	arr_name: string,
+}
+
+RuleKind :: enum { MAIN, BEGIN, END }
+
+Rule :: struct {
+	kind:    RuleKind,
+	pattern: ^Expr,
+	action:  ^Stmt,
+}
+
+Program :: struct {
+	rules: [dynamic]Rule,
+}
+
+new_expr :: proc(kind: ExprKind) -> ^Expr {
+	e := new(Expr)
+	e.kind = kind
+	return e
+}
+
+new_stmt :: proc(kind: StmtKind) -> ^Stmt {
+	s := new(Stmt)
+	s.kind = kind
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+Parser :: struct {
+	lx:  Lexer,
+	tok: Token,
+}
+
+p_advance :: proc(p: ^Parser) { p.tok = lexer_next(&p.lx) }
+
+p_expect :: proc(p: ^Parser, kind: TokKind) {
+	if p.tok.kind != kind { lex_panic("oawk: syntax error: unexpected token") }
+	p_advance(p)
+}
+
+p_skip_nl :: proc(p: ^Parser) {
+	for p.tok.kind == .NL { p_advance(p) }
+}
+
+p_skip_sep :: proc(p: ^Parser) {
+	for p.tok.kind == .NL || p.tok.kind == .SEMI { p_advance(p) }
+}
+
+parse_program :: proc(src: string) -> Program {
+	p := Parser{lx = Lexer{src = src}}
+	p_advance(&p)
+	prog := Program{}
+	for {
+		p_skip_sep(&p)
+		if p.tok.kind == .EOF { break }
+		rule := Rule{kind = .MAIN}
+		if p.tok.kind == .IDENT && p.tok.text == "BEGIN" {
+			p_advance(&p)
+			rule.kind = .BEGIN
+			p_skip_nl(&p)
+			rule.action = parse_block(&p)
+			append(&prog.rules, rule)
+			continue
+		}
+		if p.tok.kind == .IDENT && p.tok.text == "END" {
+			p_advance(&p)
+			rule.kind = .END
+			p_skip_nl(&p)
+			rule.action = parse_block(&p)
+			append(&prog.rules, rule)
+			continue
+		}
+		if p.tok.kind == .LBRACE {
+			rule.action = parse_block(&p)
+			append(&prog.rules, rule)
+			continue
+		}
+		rule.pattern = parse_assign(&p)
+		p_skip_nl(&p)
+		if p.tok.kind == .LBRACE {
+			rule.action = parse_block(&p)
+		}
+		append(&prog.rules, rule)
+	}
+	return prog
+}
+
+parse_block :: proc(p: ^Parser) -> ^Stmt {
+	p_expect(p, .LBRACE)
+	s := new_stmt(.BLOCK)
+	for {
+		p_skip_sep(p)
+		if p.tok.kind == .RBRACE { break }
+		if p.tok.kind == .EOF { lex_panic("oawk: syntax error: unterminated block") }
+		st := parse_stmt(p)
+		if st != nil { append(&s.stmts, st) }
+	}
+	p_expect(p, .RBRACE)
+	return s
+}
+
+parse_stmt :: proc(p: ^Parser) -> ^Stmt {
+	p_skip_sep(p)
+	if p.tok.kind == .LBRACE { return parse_block(p) }
+	if p.tok.kind == .RBRACE || p.tok.kind == .EOF { return nil }
+	if p.tok.kind == .IDENT {
+		switch p.tok.text {
+		case "if":
+			p_advance(p)
+			p_expect(p, .LPAREN)
+			s := new_stmt(.IF)
+			p_skip_nl(p)
+			s.cond = parse_assign(p)
+			p_skip_nl(p)
+			p_expect(p, .RPAREN)
+			s.then_s = parse_stmt(p)
+			p_skip_nl(p)
+			if p.tok.kind == .IDENT && p.tok.text == "else" {
+				p_advance(p)
+				s.else_s = parse_stmt(p)
+			}
+			return s
+		case "while":
+			p_advance(p)
+			p_expect(p, .LPAREN)
+			s := new_stmt(.WHILE)
+			p_skip_nl(p)
+			s.cond = parse_assign(p)
+			p_skip_nl(p)
+			p_expect(p, .RPAREN)
+			s.body = parse_stmt(p)
+			return s
+		case "for":
+			p_advance(p)
+			p_expect(p, .LPAREN)
+			p_skip_nl(p)
+			s := new_stmt(.FOR_IN)
+			if p.tok.kind != .IDENT { lex_panic("oawk: syntax error: for-in expected") }
+			s.var_name = p.tok.text
+			p_advance(p)
+			if !(p.tok.kind == .IDENT && p.tok.text == "in") { lex_panic("oawk: syntax error: expected 'in'") }
+			p_advance(p)
+			if p.tok.kind != .IDENT { lex_panic("oawk: syntax error: array name expected") }
+			s.arr_name = p.tok.text
+			p_advance(p)
+			p_skip_nl(p)
+			p_expect(p, .RPAREN)
+			s.body = parse_stmt(p)
+			return s
+		case "print":
+			p_advance(p)
+			s := new_stmt(.PRINT)
+			if p.tok.kind == .LPAREN {
+				p_advance(p)
+				p_skip_nl(p)
+				if p.tok.kind != .RPAREN {
+					for {
+						append(&s.args, parse_assign(p))
+						if p.tok.kind == .COMMA { p_advance(p); p_skip_nl(p); continue }
+						break
+					}
+				}
+				p_skip_nl(p)
+				p_expect(p, .RPAREN)
+			} else if p.tok.kind == .NL || p.tok.kind == .SEMI || p.tok.kind == .RBRACE || p.tok.kind == .EOF {
+				// bare print
+			} else {
+				for {
+					append(&s.args, parse_assign(p))
+					if p.tok.kind == .COMMA { p_advance(p); p_skip_nl(p); continue }
+					break
+				}
+			}
+			return s
+		case "break":
+			p_advance(p)
+			return new_stmt(.BREAK)
+		case "continue":
+			p_advance(p)
+			return new_stmt(.CONTINUE)
+		case "next":
+			p_advance(p)
+			return new_stmt(.NEXT)
+		}
+	}
+	s := new_stmt(.EXPR)
+	s.expr = parse_assign(p)
+	return s
+}
+
+parse_assign :: proc(p: ^Parser) -> ^Expr {
+	left := parse_or(p)
+	aop: AssignOp
+	#partial switch p.tok.kind {
+	case .ASSIGN: aop = .EQ
+	case .PLUSEQ: aop = .ADD
+	case .MINUSEQ: aop = .SUB
+	case .STARTEQ: aop = .MUL
+	case .SLASHEQ: aop = .DIV
+	case .PERCENTEQ: aop = .MOD
+	case: return left
+	}
+	p_advance(p)
+	p_skip_nl(p)
+	right := parse_assign(p)
+	e := new_expr(.ASSIGN)
+	e.aop = aop
+	e.left = left
+	e.right = right
+	return e
+}
+
+bin_node :: proc(op: BinOp, l: ^Expr, r: ^Expr) -> ^Expr {
+	e := new_expr(.BINARY)
+	e.op = op
+	e.left = l
+	e.right = r
+	return e
+}
+
+parse_or :: proc(p: ^Parser) -> ^Expr {
+	left := parse_and(p)
+	for p.tok.kind == .OR {
+		p_advance(p)
+		p_skip_nl(p)
+		left = bin_node(.OR, left, parse_and(p))
+	}
+	return left
+}
+
+parse_and :: proc(p: ^Parser) -> ^Expr {
+	left := parse_match(p)
+	for p.tok.kind == .AND {
+		p_advance(p)
+		p_skip_nl(p)
+		left = bin_node(.AND, left, parse_match(p))
+	}
+	return left
+}
+
+parse_match :: proc(p: ^Parser) -> ^Expr {
+	left := parse_cmp(p)
+	for p.tok.kind == .TILDE || p.tok.kind == .NOTTILDE {
+		op: BinOp = .MATCH
+		if p.tok.kind == .NOTTILDE { op = .NOTMATCH }
+		p_advance(p)
+		p_skip_nl(p)
+		left = bin_node(op, left, parse_cmp(p))
+	}
+	return left
+}
+
+parse_cmp :: proc(p: ^Parser) -> ^Expr {
+	left := parse_add(p)
+	for {
+		op: BinOp
+		#partial switch p.tok.kind {
+		case .EQ: op = .EQ
+		case .NE: op = .NE
+		case .LT: op = .LT
+		case .LE: op = .LE
+		case .GT: op = .GT
+		case .GE: op = .GE
+		case: return left
+		}
+		p_advance(p)
+		p_skip_nl(p)
+		left = bin_node(op, left, parse_add(p))
+	}
+}
+
+parse_add :: proc(p: ^Parser) -> ^Expr {
+	left := parse_mul(p)
+	for p.tok.kind == .PLUS || p.tok.kind == .MINUS {
+		op: BinOp = .ADD
+		if p.tok.kind == .MINUS { op = .SUB }
+		p_advance(p)
+		p_skip_nl(p)
+		left = bin_node(op, left, parse_mul(p))
+	}
+	return left
+}
+
+parse_mul :: proc(p: ^Parser) -> ^Expr {
+	left := parse_unary(p)
+	for p.tok.kind == .STAR || p.tok.kind == .SLASH || p.tok.kind == .PERCENT {
+		op: BinOp = .MUL
+		if p.tok.kind == .SLASH { op = .DIV }
+		if p.tok.kind == .PERCENT { op = .MOD }
+		p_advance(p)
+		p_skip_nl(p)
+		left = bin_node(op, left, parse_unary(p))
+	}
+	return left
+}
+
+parse_unary :: proc(p: ^Parser) -> ^Expr {
+	#partial switch p.tok.kind {
+	case .MINUS:
+		p_advance(p)
+		e := new_expr(.UNARY)
+		e.uop = .NEG
+		e.left = parse_unary(p)
+		return e
+	case .PLUS:
+		p_advance(p)
+		e := new_expr(.UNARY)
+		e.uop = .POS
+		e.left = parse_unary(p)
+		return e
+	case .NOT:
+		p_advance(p)
+		e := new_expr(.UNARY)
+		e.uop = .NOT
+		e.left = parse_unary(p)
+		return e
+	case .INC:
+		p_advance(p)
+		e := new_expr(.UNARY)
+		e.uop = .PREINC
+		e.left = parse_unary(p)
+		return e
+	case .DEC:
+		p_advance(p)
+		e := new_expr(.UNARY)
+		e.uop = .PREDEC
+		e.left = parse_unary(p)
+		return e
+	case .DOLLAR:
+		p_advance(p)
+		operand := parse_postfix(p)
+		if operand.kind == .NUM && operand.is_int {
+			e := new_expr(.FIELD_CONST)
+			e.field_idx = int(operand.num_i)
+			return e
+		}
+		e := new_expr(.FIELD_DYN)
+		e.index = operand
+		return e
+	}
+	return parse_postfix(p)
+}
+
+parse_postfix :: proc(p: ^Parser) -> ^Expr {
+	e := parse_primary(p)
+	for p.tok.kind == .INC || p.tok.kind == .DEC {
+		ne := new_expr(.UNARY)
+		if p.tok.kind == .INC { ne.uop = .POSTINC } else { ne.uop = .POSTDEC }
+		ne.left = e
+		e = ne
+		p_advance(p)
+	}
+	return e
+}
+
+parse_primary :: proc(p: ^Parser) -> ^Expr {
+	#partial switch p.tok.kind {
+	case .NUMBER:
+		e := new_expr(.NUM)
+		e.str = p.tok.text
+		if iv, ok := parse_fast_i64(p.tok.text); ok {
+			e.is_int = true
+			e.num_i = iv
+			e.num_f = f64(iv)
+		} else {
+			fv, _ := strconv.parse_f64(p.tok.text)
+			e.num_f = fv
+			e.num_i = i64(fv)
+		}
+		p_advance(p)
+		return e
+	case .STRING:
+		e := new_expr(.STR)
+		e.str = p.tok.text
+		p_advance(p)
+		return e
+	case .REGEX:
+		e := new_expr(.REGEX)
+		e.str = p.tok.text
+		p_advance(p)
+		return e
+	case .LPAREN:
+		p_advance(p)
+		p_skip_nl(p)
+		e := parse_assign(p)
+		p_skip_nl(p)
+		p_expect(p, .RPAREN)
+		return e
+	case .IDENT:
+		name := p.tok.text
+		p_advance(p)
+		if p.tok.kind == .LPAREN {
+			p_advance(p)
+			e := new_expr(.CALL)
+			e.name = name
+			p_skip_nl(p)
+			if p.tok.kind != .RPAREN {
+				for {
+					append(&e.args, parse_assign(p))
+					p_skip_nl(p)
+					if p.tok.kind == .COMMA { p_advance(p); p_skip_nl(p); continue }
+					break
+				}
+			}
+			p_skip_nl(p)
+			p_expect(p, .RPAREN)
+			return e
+		}
+		if name == "length" && p.tok.kind != .ASSIGN && p.tok.kind != .PLUSEQ && p.tok.kind != .INC && p.tok.kind != .DEC && p.tok.kind != .LBRACKET {
+			e := new_expr(.CALL)
+			e.name = "length"
+			return e
+		}
+		if p.tok.kind == .LBRACKET {
+			p_advance(p)
+			p_skip_nl(p)
+			e := new_expr(.INDEX)
+			e.name = name
+			e.index = parse_assign(p)
+			p_skip_nl(p)
+			p_expect(p, .RBRACKET)
+			return e
+		}
+		e := new_expr(.VAR)
+		e.name = name
+		return e
+	}
+	lex_panic("oawk: syntax error: expected expression")
+	return new_expr(.NUM)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal backtracking regex (bytes): literals, ., classes, escapes,
+// quantifiers * + ? {n,m}, anchors ^ $.
+// ---------------------------------------------------------------------------
+
+ReKind :: enum { Char, Any, Class, BOL, EOL }
+
+ReAtom :: struct {
+	kind: ReKind,
+	ch:   u8,
+	cls:  [256]bool,
+	lo:   int,
+	hi:   int, // -1 = unbounded
+}
+
+re_add_range :: proc(at: ^ReAtom, lo: u8, hi: u8) {
+	v := int(lo)
+	for v <= int(hi) {
+		at.cls[v] = true
+		v += 1
+	}
+}
+
+re_class_escape :: proc(at: ^ReAtom, e: u8) -> bool {
+	switch e {
+	case 'd':
+		re_add_range(at, '0', '9')
+	case 'w':
+		re_add_range(at, 'a', 'z')
+		re_add_range(at, 'A', 'Z')
+		re_add_range(at, '0', '9')
+		at.cls['_'] = true
+	case 's':
+		at.cls[' '] = true
+		at.cls['\t'] = true
+		at.cls['\n'] = true
+		at.cls['\r'] = true
+	case 'D', 'W', 'S':
+		tmp := ReAtom{}
+		re_class_escape(&tmp, e + 32)
+		for i := 0; i < 256; i += 1 { at.cls[i] = !tmp.cls[i] }
+	case:
+		return false
+	}
+	return true
+}
+
+compile_regex :: proc(pat: string) -> []ReAtom {
+	atoms := make([dynamic]ReAtom, 0, 8)
+	i := 0
+	for i < len(pat) {
+		at := ReAtom{kind = .Char, lo = 1, hi = 1}
+		c := pat[i]
+		i += 1
+		quantifiable := true
+		if c == '^' {
+			at.kind = .BOL
+			quantifiable = false
+		} else if c == '$' {
+			at.kind = .EOL
+			quantifiable = false
+		} else if c == '.' {
+			at.kind = .Any
+		} else if c == '[' {
+			at.kind = .Class
+			neg := false
+			if i < len(pat) && pat[i] == '^' {
+				neg = true
+				i += 1
+			}
+			first := true
+			for i < len(pat) {
+				cc := pat[i]
+				if cc == ']' && !first {
+					i += 1
+					break
+				}
+				first = false
+				lo_ch := cc
+				i += 1
+				if cc == '\\' && i < len(pat) {
+					e := pat[i]
+					i += 1
+					if re_class_escape(&at, e) { continue }
+					lo_ch = unescape_char(e)
+				}
+				if i + 1 < len(pat) && pat[i] == '-' && pat[i + 1] != ']' {
+					i += 1
+					hi_ch := pat[i]
+					i += 1
+					if hi_ch == '\\' && i < len(pat) {
+						hi_ch = unescape_char(pat[i])
+						i += 1
+					}
+					re_add_range(&at, lo_ch, hi_ch)
+				} else {
+					at.cls[lo_ch] = true
+				}
+			}
+			if neg {
+				for k := 0; k < 256; k += 1 { at.cls[k] = !at.cls[k] }
+			}
+		} else if c == '\\' && i < len(pat) {
+			e := pat[i]
+			i += 1
+			if re_class_escape(&at, e) {
+				at.kind = .Class
+			} else {
+				at.kind = .Char
+				at.ch = unescape_char(e)
+			}
+		} else {
+			at.kind = .Char
+			at.ch = c
+		}
+		if quantifiable && i < len(pat) {
+			q := pat[i]
+			if q == '*' {
+				at.lo = 0
+				at.hi = -1
+				i += 1
+			} else if q == '+' {
+				at.lo = 1
+				at.hi = -1
+				i += 1
+			} else if q == '?' {
+				at.lo = 0
+				at.hi = 1
+				i += 1
+			} else if q == '{' {
+				// Try {n}, {n,}, {n,m}; otherwise literal '{' handling is skipped.
+				j := i + 1
+				lo_v := 0
+				lo_ok := false
+				for j < len(pat) && pat[j] >= '0' && pat[j] <= '9' {
+					lo_v = lo_v * 10 + int(pat[j] - '0')
+					lo_ok = true
+					j += 1
+				}
+				hi_v := lo_v
+				valid := lo_ok
+				if valid && j < len(pat) && pat[j] == ',' {
+					j += 1
+					hi_v = -1
+					for j < len(pat) && pat[j] >= '0' && pat[j] <= '9' {
+						if hi_v < 0 { hi_v = 0 }
+						hi_v = hi_v * 10 + int(pat[j] - '0')
+						j += 1
+					}
+				}
+				if valid && j < len(pat) && pat[j] == '}' {
+					at.lo = lo_v
+					at.hi = hi_v
+					i = j + 1
+				}
+			}
+			// Lazy marker: consume following '?'.
+			if (q == '*' || q == '+' || q == '?') && i < len(pat) && pat[i] == '?' { i += 1 }
+		}
+		append(&atoms, at)
+	}
+	return atoms[:]
+}
+
+re_atom_matches :: proc(at: ^ReAtom, b: u8) -> bool {
+	switch at.kind {
+	case .Char: return at.ch == b
+	case .Any: return b != '\n'
+	case .Class: return at.cls[b]
+	case .BOL, .EOL: return false
+	}
+	return false
+}
+
+re_match_here :: proc(atoms: []ReAtom, ai: int, text: string, pos: int) -> (int, bool) {
+	if ai >= len(atoms) { return pos, true }
+	at := &atoms[ai]
+	if at.kind == .BOL {
+		if pos != 0 { return 0, false }
+		return re_match_here(atoms, ai + 1, text, pos)
+	}
+	if at.kind == .EOL {
+		if pos != len(text) { return 0, false }
+		return re_match_here(atoms, ai + 1, text, pos)
+	}
+	// Count max repetitions.
+	max_rep := 0
+	limit := len(text) - pos
+	if at.hi >= 0 && at.hi < limit { limit = at.hi }
+	for max_rep < limit && re_atom_matches(at, text[pos + max_rep]) { max_rep += 1 }
+	for cnt := max_rep; cnt >= at.lo; cnt -= 1 {
+		if end, ok := re_match_here(atoms, ai + 1, text, pos + cnt); ok {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+regex_search_from :: proc(atoms: []ReAtom, text: string, from: int) -> (int, int, bool) {
+	for start := from; start <= len(text); start += 1 {
+		if end, ok := re_match_here(atoms, 0, text, start); ok {
+			return start, end, true
+		}
+	}
+	return 0, 0, false
+}
+
+regex_matches :: proc(pat: string, text: string) -> bool {
+	atoms := compile_regex(pat)
+	_, _, ok := regex_search_from(atoms, text, 0)
+	return ok
+}
+
+write_repl_expanded :: proc(sb: ^strings.Builder, repl: string, matched: string) {
+	i := 0
+	for i < len(repl) {
+		c := repl[i]
+		i += 1
+		if c == '&' {
+			strings.write_string(sb, matched)
+		} else if c == '\\' && i < len(repl) {
+			strings.write_byte(sb, repl[i])
+			i += 1
+		} else {
+			strings.write_byte(sb, c)
+		}
+	}
+}
+
+replace_regex :: proc(pat: string, repl: string, s: string, global: bool) -> (string, int) {
+	atoms := compile_regex(pat)
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	count := 0
+	cur := 0
+	for cur <= len(s) {
+		ms, me, found := regex_search_from(atoms, s, cur)
+		if !found { break }
+		strings.write_string(&sb, s[cur:ms])
+		write_repl_expanded(&sb, repl, s[ms:me])
+		count += 1
+		if !global {
+			cur = me
+			break
+		}
+		if me == ms {
+			if me < len(s) {
+				strings.write_byte(&sb, s[me])
+				cur = me + 1
+			} else {
+				cur = me
+				break
+			}
+		} else {
+			cur = me
+		}
+	}
+	if cur <= len(s) { strings.write_string(&sb, s[cur:]) }
+	return strings.to_string(sb), count
+}
+
+// ---------------------------------------------------------------------------
+// General interpreter
+// ---------------------------------------------------------------------------
+
+Flow :: enum { None, Break, Continue, Next }
+
+Interp :: struct {
+	prog:       ^Program,
+	vars:       map[string]Value,
+	arrays:     map[string]map[string]Value,
+	fields:     [dynamic]string,
+	record:     string,
+	fs:         string,
+	fs_byte:    u8,
+	fs_single:  bool,
+	fs_default: bool,
+	max_field:  int,
+	need_full:  bool,
+	flow:       Flow,
+}
+
+interp_init :: proc(prog: ^Program, fs: string) -> Interp {
+	it := Interp{prog = prog, fs = fs}
+	it.vars = make(map[string]Value)
+	it.arrays = make(map[string]map[string]Value)
+	it.fields = make([dynamic]string, 0, 16)
+	if len(fs) == 0 || fs == " " {
+		it.fs_default = true
+		it.fs_single = false
+	} else if len(fs) == 1 {
+		it.fs_single = true
+		it.fs_byte = fs[0]
+	}
+	it.vars["OFS"] = v_str(" ")
+	return it
+}
+
+interp_get_array :: proc(it: ^Interp, name: string) -> ^map[string]Value {
+	if _, ok := it.arrays[name]; !ok {
+		it.arrays[name] = make(map[string]Value)
+	}
+	return &it.arrays[name]
+}
+
+is_sep_space :: proc(c: u8) -> bool { return c == ' ' || c == '\t' }
+
+interp_set_record :: proc(it: ^Interp, rec: string) {
+	it.record = rec
+	clear(&it.fields)
+	total := 0
+	if it.fs_single {
+		start := 0
+		for i := 0; i <= len(rec); i += 1 {
+			if i == len(rec) || rec[i] == it.fs_byte {
+				append(&it.fields, rec[start:i])
+				total += 1
+				if !it.need_full && total >= it.max_field && it.max_field > 0 { break }
+				start = i + 1
+			}
+		}
+	} else if it.fs_default {
+		i := 0
+		for i < len(rec) {
+			for i < len(rec) && is_sep_space(rec[i]) { i += 1 }
+			if i >= len(rec) { break }
+			start := i
+			for i < len(rec) && !is_sep_space(rec[i]) { i += 1 }
+			append(&it.fields, rec[start:i])
+			total += 1
+			if !it.need_full && total >= it.max_field && it.max_field > 0 { break }
+		}
+	} else {
+		// Multi-character FS: literal substring split.
+		start := 0
+		for {
+			idx := strings.index(rec[start:], it.fs)
+			if idx < 0 {
+				append(&it.fields, rec[start:])
+				total += 1
+				break
+			}
+			append(&it.fields, rec[start:start + idx])
+			total += 1
+			if !it.need_full && total >= it.max_field && it.max_field > 0 { break }
+			start = start + idx + len(it.fs)
+		}
+	}
+	if it.need_full { it.vars["NF"] = v_num_i(i64(total)) }
+}
+
+interp_field_str :: proc(it: ^Interp, idx: int) -> string {
+	if idx == 0 { return it.record }
+	if idx < 1 || idx > len(it.fields) { return "" }
+	return it.fields[idx - 1]
+}
+
+clone_string :: proc(s: string) -> string {
+	if len(s) == 0 { return "" }
+	b := make([]u8, len(s))
+	copy(b, transmute([]u8)s)
+	return string(b)
+}
+
+key_string :: proc(v: Value) -> string {
+	switch v.kind {
+	case .Str, .NumStr:
+		return v.s
+	case .Num:
+		return clone_string(val_str(v))
+	}
+	return ""
+}
+
+rebuild_record :: proc(it: ^Interp) {
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	for f, i in it.fields {
+		if i > 0 {
+			if it.fs_single {
+				strings.write_byte(&sb, it.fs_byte)
+			} else if len(it.fs) > 0 && !it.fs_default {
+				strings.write_string(&sb, it.fs)
+			} else {
+				strings.write_byte(&sb, ' ')
+			}
+		}
+		strings.write_string(&sb, f)
+	}
+	it.record = strings.to_string(sb)
+}
+
+interp_set_field :: proc(it: ^Interp, idx: int, val: string) {
+	if idx == 0 {
+		it.record = clone_string(val)
+		return
+	}
+	if idx < 1 { return }
+	for len(it.fields) < idx { append(&it.fields, "") }
+	it.fields[idx - 1] = clone_string(val)
+	rebuild_record(it)
+}
+
+assign_to :: proc(it: ^Interp, target: ^Expr, val: Value) {
+	#partial switch target.kind {
+	case .VAR:
+		it.vars[target.name] = val
+		if target.name == "FS" {
+			nfs := clone_string(val_str(val))
+			it.fs = nfs
+			if len(nfs) == 0 || nfs == " " {
+				it.fs_default = true
+				it.fs_single = false
+			} else if len(nfs) == 1 {
+				it.fs_default = false
+				it.fs_single = true
+				it.fs_byte = nfs[0]
+			} else {
+				it.fs_default = false
+				it.fs_single = false
+			}
+		}
+	case .FIELD_CONST:
+		interp_set_field(it, target.field_idx, val_str(val))
+	case .FIELD_DYN:
+		idx := int(val_i64(eval_expr(it, target.index)))
+		interp_set_field(it, idx, val_str(val))
+	case .INDEX:
+		k := key_string(eval_expr(it, target.index))
+		arr := interp_get_array(it, target.name)
+		arr^[k] = val
+	case:
+	}
+}
+
+eval_target :: proc(it: ^Interp, target: ^Expr) -> Value { return eval_expr(it, target) }
+
+arith_values :: proc(op: BinOp, a: Value, b: Value) -> Value {
+	af := val_f64(a)
+	bf := val_f64(b)
+	both_int := val_is_int(a) && val_is_int(b)
+	i64_max: i64 = 9223372036854775807
+	i64_min: i64 = -9223372036854775807 - 1
+	#partial switch op {
+	case .ADD:
+		if both_int {
+			ai := val_i64(a)
+			bi := val_i64(b)
+			if (bi > 0 && ai > i64_max - bi) || (bi < 0 && ai < i64_min - bi) { return v_num_f(af + bf) }
+			return v_num_i(ai + bi)
+		}
+		return v_num_f(af + bf)
+	case .SUB:
+		if both_int {
+			ai := val_i64(a)
+			bi := val_i64(b)
+			if (bi < 0 && ai > i64_max + bi) || (bi > 0 && ai < i64_min + bi) { return v_num_f(af - bf) }
+			return v_num_i(ai - bi)
+		}
+		return v_num_f(af - bf)
+	case .MUL:
+		if both_int {
+			ai := val_i64(a)
+			bi := val_i64(b)
+			if (ai == i64_min && bi == -1) || (bi == i64_min && ai == -1) { return v_num_f(af * bf) }
+			r := ai * bi
+			if bi != 0 && r / bi != ai { return v_num_f(af * bf) }
+			return v_num_i(r)
+		}
+		return v_num_f(af * bf)
+	case .DIV:
+		if bf == 0 {
+			out_flush()
+			write_stderr("oawk: division by zero\n")
+			os.exit(2)
+		}
+		return v_num_f(af / bf)
+	case .MOD:
+		if bf == 0 && !both_int {
+			out_flush()
+			write_stderr("oawk: division by zero\n")
+			os.exit(2)
+		}
+		if both_int {
+			d := val_i64(b)
+			if d == 0 {
+				out_flush()
+				write_stderr("oawk: division by zero\n")
+				os.exit(2)
+			}
+			if val_i64(a) == i64_min && d == -1 { return v_num_i(0) }
+			return v_num_i(val_i64(a) % d)
+		}
+		bi := i64(bf)
+		if bi == 0 { return v_num_f(0) }
+		return v_num_f(af - f64(i64(af / bf)) * bf)
+	case:
+		return v_num_f(0)
+	}
+}
+
+eval_expr :: proc(it: ^Interp, e: ^Expr) -> Value {
+	if e == nil { return v_num_i(0) }
+	switch e.kind {
+	case .NUM:
+		if e.is_int { return v_num_i(e.num_i) }
+		return v_num_f(e.num_f)
+	case .STR:
+		return v_str(e.str)
+	case .REGEX:
+		return v_str(e.str)
+	case .VAR:
+		v, ok := it.vars[e.name]
+		if !ok { return v_num_i(0) }
+		return v
+	case .FIELD_CONST:
+		return v_field(interp_field_str(it, e.field_idx))
+	case .FIELD_DYN:
+		idx := int(val_i64(eval_expr(it, e.index)))
+		return v_field(interp_field_str(it, idx))
+	case .INDEX:
+		k := key_string(eval_expr(it, e.index))
+		arr := interp_get_array(it, e.name)
+		v, ok := arr^[k]
+		if !ok { return v_num_i(0) }
+		return v
+	case .UNARY:
+		return eval_unary(it, e)
+	case .ASSIGN:
+		return eval_assign(it, e)
+	case .BINARY:
+		return eval_binary(it, e)
+	case .CALL:
+		return eval_call(it, e)
+	}
+	return v_num_i(0)
+}
+
+eval_unary :: proc(it: ^Interp, e: ^Expr) -> Value {
+	switch e.uop {
+	case .NEG:
+		v := eval_expr(it, e.left)
+		if val_is_int(v) && val_i64(v) != (-9223372036854775807 - 1) { return v_num_i(-val_i64(v)) }
+		return v_num_f(-val_f64(v))
+	case .POS:
+		return eval_expr(it, e.left)
+	case .NOT:
+		if truthy(eval_expr(it, e.left)) { return v_num_i(0) }
+		return v_num_i(1)
+	case .PREINC, .PREDEC, .POSTINC, .POSTDEC:
+		delta: i64 = 1
+		if e.uop == .PREDEC || e.uop == .POSTDEC { delta = -1 }
+		old := eval_target(it, e.left)
+		nv: Value
+		if val_is_int(old) && !(delta > 0 && val_i64(old) == 9223372036854775807) && !(delta < 0 && val_i64(old) == (-9223372036854775807 - 1)) {
+			nv = v_num_i(val_i64(old) + delta)
+		} else {
+			nv = v_num_f(val_f64(old) + f64(delta))
+		}
+		assign_to(it, e.left, nv)
+		if e.uop == .PREINC || e.uop == .PREDEC { return nv }
+		// Postfix returns the old numeric value.
+		if val_is_int(old) { return v_num_i(val_i64(old)) }
+		return v_num_f(val_f64(old))
+	}
+	return v_num_i(0)
+}
+
+eval_assign :: proc(it: ^Interp, e: ^Expr) -> Value {
+	val := eval_expr(it, e.right)
+	if e.aop == .EQ {
+		assign_to(it, e.left, val)
+		return val
+	}
+	cur := eval_target(it, e.left)
+	op: BinOp = .ADD
+	switch e.aop {
+	case .ADD: op = .ADD
+	case .SUB: op = .SUB
+	case .MUL: op = .MUL
+	case .DIV: op = .DIV
+	case .MOD: op = .MOD
+	case .EQ: op = .ADD
+	}
+	nv := arith_values(op, cur, val)
+	assign_to(it, e.left, nv)
+	return nv
+}
+
+eval_binary :: proc(it: ^Interp, e: ^Expr) -> Value {
+	switch e.op {
+	case .AND:
+		if !truthy(eval_expr(it, e.left)) { return v_num_i(0) }
+		if truthy(eval_expr(it, e.right)) { return v_num_i(1) }
+		return v_num_i(0)
+	case .OR:
+		if truthy(eval_expr(it, e.left)) { return v_num_i(1) }
+		if truthy(eval_expr(it, e.right)) { return v_num_i(1) }
+		return v_num_i(0)
+	case .MATCH, .NOTMATCH:
+		text := val_str_slot(eval_expr(it, e.left), 0)
+		pat := ""
+		if e.right.kind == .REGEX {
+			pat = e.right.str
+		} else {
+			pat = val_str_slot(eval_expr(it, e.right), 1)
+		}
+		m := regex_matches(pat, text)
+		if e.op == .NOTMATCH { m = !m }
+		if m { return v_num_i(1) }
+		return v_num_i(0)
+	case .EQ, .NE, .LT, .LE, .GT, .GE:
+		a := eval_expr(it, e.left)
+		b := eval_expr(it, e.right)
+		c := cmp_values(a, b)
+		res := false
+		#partial switch e.op {
+		case .EQ: res = c == 0
+		case .NE: res = c != 0
+		case .LT: res = c < 0
+		case .LE: res = c <= 0
+		case .GT: res = c > 0
+		case .GE: res = c >= 0
+		case: res = false
+		}
+		if res { return v_num_i(1) }
+		return v_num_i(0)
+	case .ADD, .SUB, .MUL, .DIV, .MOD:
+		a := eval_expr(it, e.left)
+		b := eval_expr(it, e.right)
+		return arith_values(e.op, a, b)
+	}
+	return v_num_i(0)
+}
+
+eval_call :: proc(it: ^Interp, e: ^Expr) -> Value {
+	switch e.name {
+	case "length":
+		if len(e.args) == 0 { return v_num_i(i64(len(it.record))) }
+		return v_num_i(i64(len(val_str(eval_expr(it, e.args[0])))))
+	case "gsub", "sub":
+		global := e.name == "gsub"
+		if len(e.args) < 2 { return v_num_i(0) }
+		pat := ""
+		if e.args[0].kind == .REGEX {
+			pat = e.args[0].str
+		} else if e.args[0].kind == .STR {
+			pat = e.args[0].str
+		} else {
+			pat = val_str_slot(eval_expr(it, e.args[0]), 0)
+		}
+		repl := val_str_slot(eval_expr(it, e.args[1]), 1)
+		target: ^Expr = nil
+		cur := it.record
+		if len(e.args) >= 3 {
+			target = e.args[2]
+			cur = val_str_slot(eval_expr(it, target), 2)
+		}
+		result, count := replace_regex(pat, repl, cur, global)
+		if target != nil {
+			assign_to(it, target, v_field(result))
+		} else {
+			it.record = result
+			// Re-split fields after $0 replacement.
+			interp_set_record(it, result)
+		}
+		return v_num_i(i64(count))
+	case "substr":
+		if len(e.args) < 2 { return v_str("") }
+		s := clone_string(val_str(eval_expr(it, e.args[0])))
+		start := int(val_i64(eval_expr(it, e.args[1]))) - 1
+		if start < 0 { start = 0 }
+		if start > len(s) { return v_str("") }
+		end := len(s)
+		if len(e.args) >= 3 {
+			n := int(val_i64(eval_expr(it, e.args[2])))
+			if n < 0 { n = 0 }
+			end = start + n
+			if end > len(s) { end = len(s) }
+		}
+		return v_str(s[start:end])
+	case "index":
+		if len(e.args) < 2 { return v_num_i(0) }
+		s := val_str_slot(eval_expr(it, e.args[0]), 0)
+		sub := val_str_slot(eval_expr(it, e.args[1]), 1)
+		idx := strings.index(s, sub)
+		if idx < 0 { return v_num_i(0) }
+		return v_num_i(i64(idx + 1))
+	case "tolower":
+		if len(e.args) < 1 { return v_str("") }
+		s := val_str(eval_expr(it, e.args[0]))
+		b := make([]u8, len(s))
+		for i := 0; i < len(s); i += 1 {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' { c += 32 }
+			b[i] = c
+		}
+		return v_str(string(b))
+	case "toupper":
+		if len(e.args) < 1 { return v_str("") }
+		s := val_str(eval_expr(it, e.args[0]))
+		b := make([]u8, len(s))
+		for i := 0; i < len(s); i += 1 {
+			c := s[i]
+			if c >= 'a' && c <= 'z' { c -= 32 }
+			b[i] = c
+		}
+		return v_str(string(b))
+	case "split":
+		// Minimal split(s, arr [, sep]): fills arr with 1-based fields.
+		if len(e.args) < 2 { return v_num_i(0) }
+		s := val_str_slot(eval_expr(it, e.args[0]), 0)
+		arr_expr := e.args[1]
+		if arr_expr.kind != .VAR { return v_num_i(0) }
+		sep: u8 = ' '
+		single := false
+		if len(e.args) >= 3 {
+			sp := val_str_slot(eval_expr(it, e.args[2]), 1)
+			if len(sp) == 1 {
+				sep = sp[0]
+				single = true
+			}
+		}
+		arr := interp_get_array(it, arr_expr.name)
+		n := 0
+		if single {
+			start := 0
+			for i := 0; i <= len(s); i += 1 {
+				if i == len(s) || s[i] == sep {
+					n += 1
+					arr^[int_to_key(n)] = v_field(s[start:i])
+					start = i + 1
+				}
+			}
+		} else {
+			i := 0
+			for i < len(s) {
+				for i < len(s) && is_sep_space(s[i]) { i += 1 }
+				if i >= len(s) { break }
+				start := i
+				for i < len(s) && !is_sep_space(s[i]) { i += 1 }
+				n += 1
+				arr^[int_to_key(n)] = v_field(s[start:i])
+			}
+		}
+		return v_num_i(i64(n))
+	}
+	// Unknown builtin: evaluate args for side effects, return 0.
+	for a in e.args { _ = eval_expr(it, a) }
+	return v_num_i(0)
+}
+
+int_to_key :: proc(n: int) -> string {
+	buf: [32]u8
+	return clone_string(strip_plus(strconv.write_int(buf[:], i64(n), 10)))
+}
+
+ofs_string :: proc(it: ^Interp) -> string {
+	v, ok := it.vars["OFS"]
+	if !ok { return " " }
+	return val_str_slot(v, 2)
+}
+
+exec_stmt :: proc(it: ^Interp, s: ^Stmt) {
+	if s == nil { return }
+	switch s.kind {
+	case .BLOCK:
+		for st in s.stmts {
+			exec_stmt(it, st)
+			if it.flow != .None { return }
+		}
+	case .EXPR:
+		_ = eval_expr(it, s.expr)
+	case .IF:
+		if truthy(eval_expr(it, s.cond)) {
+			exec_stmt(it, s.then_s)
+		} else if s.else_s != nil {
+			exec_stmt(it, s.else_s)
+		}
+	case .WHILE:
+		for truthy(eval_expr(it, s.cond)) {
+			it.flow = .None
+			exec_stmt(it, s.body)
+			if it.flow == .Break {
+				it.flow = .None
+				break
+			}
+			if it.flow == .Next { break }
+		}
+	case .FOR_IN:
+		arr := interp_get_array(it, s.arr_name)
+		keys := make([dynamic]string, 0, len(arr^))
+		for k in arr^ { append(&keys, k) }
+		sort_strings(keys[:])
+		for k in keys {
+			it.vars[s.var_name] = v_str(k)
+			it.flow = .None
+			exec_stmt(it, s.body)
+			if it.flow == .Break {
+				it.flow = .None
+				break
+			}
+			if it.flow == .Next {
+				it.flow = .None
+				// next inside for-in: continue loop (approximation).
+			}
+		}
+	case .PRINT:
+		if len(s.args) == 0 {
+			out_str(it.record)
+			out_byte('\n')
+			return
+		}
+		ofs := ofs_string(it)
+		for a, i in s.args {
+			if i > 0 { out_str(ofs) }
+			v := eval_expr(it, a)
+			out_str(val_str(v))
+		}
+		out_byte('\n')
+	case .BREAK:
+		it.flow = .Break
+	case .CONTINUE:
+		it.flow = .Continue
+	case .NEXT:
+		it.flow = .Next
+	}
+}
+
+// ---------------------------------------------------------------------------
+// AST analysis: max field needed / need full split
+// ---------------------------------------------------------------------------
+
+analyze_expr :: proc(e: ^Expr, it: ^Interp) {
+	if e == nil { return }
+	switch e.kind {
+	case .FIELD_CONST:
+		if e.field_idx > it.max_field { it.max_field = e.field_idx }
+	case .FIELD_DYN:
+		it.need_full = true
+		analyze_expr(e.index, it)
+	case .VAR:
+		if e.name == "NF" || e.name == "NR" || e.name == "FNR" { it.need_full = true }
+	case .INDEX:
+		analyze_expr(e.index, it)
+	case .BINARY:
+		analyze_expr(e.left, it)
+		analyze_expr(e.right, it)
+	case .UNARY:
+		if (e.uop == .POSTINC || e.uop == .POSTDEC || e.uop == .PREINC || e.uop == .PREDEC) &&
+		   (e.left.kind == .FIELD_CONST || e.left.kind == .FIELD_DYN) {
+			it.need_full = true
+		}
+		analyze_expr(e.left, it)
+	case .ASSIGN:
+		if e.left.kind == .FIELD_CONST || e.left.kind == .FIELD_DYN { it.need_full = true }
+		analyze_expr(e.left, it)
+		analyze_expr(e.right, it)
+	case .CALL:
+		// gsub/sub with a field target rewrites $0 via fields.
+		if (e.name == "gsub" || e.name == "sub") && len(e.args) >= 3 {
+			t := e.args[2]
+			if t.kind == .FIELD_CONST || t.kind == .FIELD_DYN { it.need_full = true }
+		}
+		if e.name == "split" { it.need_full = true }
+		for a in e.args { analyze_expr(a, it) }
+	case .NUM, .STR, .REGEX:
+	}
+}
+
+analyze_stmt :: proc(it: ^Interp, s: ^Stmt) {
+	if s == nil { return }
+	switch s.kind {
+	case .BLOCK:
+		for st in s.stmts { analyze_stmt(it, st) }
+	case .EXPR:
+		analyze_expr(s.expr, it)
+	case .IF:
+		analyze_expr(s.cond, it)
+		analyze_stmt(it, s.then_s)
+		analyze_stmt(it, s.else_s)
+	case .WHILE:
+		analyze_expr(s.cond, it)
+		analyze_stmt(it, s.body)
+	case .FOR_IN:
+		analyze_stmt(it, s.body)
+	case .PRINT:
+		for a in s.args { analyze_expr(a, it) }
+	case .BREAK, .CONTINUE, .NEXT:
+	}
+}
+
+analyze_program :: proc(it: ^Interp) {
+	for r in it.prog.rules {
+		analyze_expr(r.pattern, it)
+		analyze_stmt(it, r.action)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fast-path detection (AST-driven)
+// ---------------------------------------------------------------------------
+
+FastKind :: enum { None, SumField, FilterCount, FreqMap, GsubPrint }
+
+CmpOp :: enum { EQ, NE, LT, LE, GT, GE }
+
+FieldCmp :: struct {
+	field:       int,
+	op:          CmpOp,
+	is_num:      bool,
+	lit_is_int:  bool,
+	lit_i:       i64,
+	lit_f:       f64,
+	lit_s:       string,
+	lit_num_str: string,
+}
+
+FastPlan :: struct {
+	kind:     FastKind,
+	field:    int,
+	var_name: string,
+	arr_name: string,
+	delta:    i64,
+	cmps:     []FieldCmp,
+	needle:   string,
+	repl:     string,
+}
+
+stmt_count :: proc(s: ^Stmt) -> int {
+	if s == nil { return 0 }
+	if s.kind == .BLOCK { return len(s.stmts) }
+	return 1
+}
+
+stmt_at :: proc(s: ^Stmt, idx: int) -> ^Stmt {
+	if s == nil { return nil }
+	if s.kind == .BLOCK { return s.stmts[idx] }
+	return s
+}
+
+is_print_var :: proc(s: ^Stmt, name: string) -> bool {
+	if s == nil || s.kind != .PRINT { return false }
+	if len(s.args) != 1 { return false }
+	return s.args[0].kind == .VAR && s.args[0].name == name
+}
+
+flip_cmp :: proc(op: CmpOp) -> CmpOp {
+	#partial switch op {
+	case .LT: return .GT
+	case .LE: return .GE
+	case .GT: return .LT
+	case .GE: return .LE
+	}
+	return op
+}
+
+make_num_str_clone :: proc(e: ^Expr) -> string {
+	if e.is_int { return clone_string(val_str(v_num_i(e.num_i))) }
+	return clone_string(val_str(v_num_f(e.num_f)))
+}
+
+collect_cmps :: proc(e: ^Expr, out: ^[dynamic]FieldCmp) -> bool {
+	if e == nil || e.kind != .BINARY { return false }
+	if e.op == .AND {
+		return collect_cmps(e.left, out) && collect_cmps(e.right, out)
+	}
+	op: CmpOp
+	#partial switch e.op {
+	case .EQ: op = .EQ
+	case .NE: op = .NE
+	case .LT: op = .LT
+	case .LE: op = .LE
+	case .GT: op = .GT
+	case .GE: op = .GE
+	case: return false
+	}
+	fc := FieldCmp{op = op}
+	lit: ^Expr = nil
+	if e.left.kind == .FIELD_CONST && (e.right.kind == .NUM || e.right.kind == .STR) {
+		fc.field = e.left.field_idx
+		lit = e.right
+	} else if e.right.kind == .FIELD_CONST && (e.left.kind == .NUM || e.left.kind == .STR) {
+		fc.field = e.right.field_idx
+		fc.op = flip_cmp(op)
+		lit = e.left
+	} else {
+		return false
+	}
+	if lit.kind == .NUM {
+		fc.is_num = true
+		fc.lit_is_int = lit.is_int
+		fc.lit_i = lit.num_i
+		fc.lit_f = lit.num_f
+		fc.lit_num_str = make_num_str_clone(lit)
+	} else {
+		fc.is_num = false
+		fc.lit_s = lit.str
+	}
+	append(out, fc)
+	return true
+}
+
+regex_has_meta :: proc(pat: string) -> bool {
+	for i := 0; i < len(pat); i += 1 {
+		switch pat[i] {
+		case '\\', '.', '[', ']', '{', '}', '(', ')', '*', '+', '?', '^', '$', '|':
+			return true
+		}
+	}
+	return false
+}
+
+detect_fast :: proc(prog: ^Program) -> FastPlan {
+	plan := FastPlan{kind = .None}
+	main_idx := -1
+	main_count := 0
+	end_idx := -1
+	end_count := 0
+	for r, i in prog.rules {
+		if r.kind == .MAIN {
+			main_count += 1
+			main_idx = i
+		}
+		if r.kind == .END {
+			end_count += 1
+			end_idx = i
+		}
+	}
+	if main_count != 1 || end_count > 1 { return plan }
+	main_rule := &prog.rules[main_idx]
+	has_end := end_count == 1
+	end_rule: ^Rule = nil
+	if has_end {
+		end_rule = &prog.rules[end_idx]
+		if end_rule.action == nil { return plan }
+	}
+	if main_rule.action == nil { return plan }
+	if stmt_count(main_rule.action) < 1 { return plan }
+
+	// 1. sum_field: { v += $K } END { print v }
+	if main_rule.pattern == nil && stmt_count(main_rule.action) == 1 {
+		st := stmt_at(main_rule.action, 0)
+		if st.kind == .EXPR && st.expr.kind == .ASSIGN && has_end && stmt_count(end_rule.action) == 1 {
+			e := st.expr
+			endst := stmt_at(end_rule.action, 0)
+			if e.aop == .ADD && e.left.kind == .VAR && e.right.kind == .FIELD_CONST && is_print_var(endst, e.left.name) {
+				plan.kind = .SumField
+				plan.var_name = e.left.name
+				plan.field = e.right.field_idx
+				return plan
+			}
+			if e.aop == .EQ && e.left.kind == .VAR && e.right.kind == .BINARY && e.right.op == .ADD && is_print_var(endst, e.left.name) {
+				r := e.right
+				if r.left.kind == .VAR && r.left.name == e.left.name && r.right.kind == .FIELD_CONST {
+					plan.kind = .SumField
+					plan.var_name = e.left.name
+					plan.field = r.right.field_idx
+					return plan
+				}
+				if r.right.kind == .VAR && r.right.name == e.left.name && r.left.kind == .FIELD_CONST {
+					plan.kind = .SumField
+					plan.var_name = e.left.name
+					plan.field = r.left.field_idx
+					return plan
+				}
+			}
+		}
+	}
+
+	// 2. filter_count: <cmps> { c++ } END { print c }
+	if main_rule.pattern != nil && has_end && stmt_count(main_rule.action) == 1 && stmt_count(end_rule.action) == 1 {
+		st := stmt_at(main_rule.action, 0)
+		endst := stmt_at(end_rule.action, 0)
+		delta: i64 = 0
+		vname := ""
+		if st.kind == .EXPR && st.expr.kind == .UNARY && st.expr.left.kind == .VAR {
+			if st.expr.uop == .POSTINC || st.expr.uop == .PREINC { delta = 1 }
+			if st.expr.uop == .POSTDEC || st.expr.uop == .PREDEC { delta = -1 }
+			vname = st.expr.left.name
+		} else if st.kind == .EXPR && st.expr.kind == .ASSIGN && st.expr.aop == .ADD && st.expr.left.kind == .VAR && st.expr.right.kind == .NUM {
+			delta = st.expr.right.num_i
+			vname = st.expr.left.name
+		}
+		if delta != 0 && is_print_var(endst, vname) {
+			cmps := make([dynamic]FieldCmp, 0, 4)
+			if collect_cmps(main_rule.pattern, &cmps) && len(cmps) > 0 {
+				plan.kind = .FilterCount
+				plan.var_name = vname
+				plan.delta = delta
+				plan.cmps = cmps[:]
+				return plan
+			}
+		}
+	}
+
+	// 3. freq_map: { a[$K]++ } END { for (k in a) print k, a[k] }
+	if main_rule.pattern == nil && has_end && stmt_count(main_rule.action) == 1 && stmt_count(end_rule.action) == 1 {
+		st := stmt_at(main_rule.action, 0)
+		endst := stmt_at(end_rule.action, 0)
+		if st.kind == .EXPR && st.expr.kind == .UNARY &&
+		   (st.expr.uop == .POSTINC || st.expr.uop == .PREINC) &&
+		   st.expr.left.kind == .INDEX && st.expr.left.index.kind == .FIELD_CONST &&
+		   endst.kind == .FOR_IN && endst.body != nil && stmt_count(endst.body) == 1 {
+			bodyst := stmt_at(endst.body, 0)
+			if bodyst.kind == .PRINT && len(bodyst.args) == 2 &&
+			   bodyst.args[0].kind == .VAR && bodyst.args[0].name == endst.var_name &&
+			   bodyst.args[1].kind == .INDEX && bodyst.args[1].name == endst.arr_name &&
+			   bodyst.args[1].index.kind == .VAR && bodyst.args[1].index.name == endst.var_name &&
+			   endst.arr_name == st.expr.left.name {
+				plan.kind = .FreqMap
+				plan.arr_name = st.expr.left.name
+				plan.field = st.expr.left.index.field_idx
+				return plan
+			}
+		}
+	}
+
+	// 4. gsub_print: { gsub(/lit/, "repl", $K); print $K }
+	if main_rule.pattern == nil && stmt_count(main_rule.action) == 2 {
+		s0 := stmt_at(main_rule.action, 0)
+		s1 := stmt_at(main_rule.action, 1)
+		if s0.kind == .EXPR && s0.expr.kind == .CALL && s0.expr.name == "gsub" && len(s0.expr.args) >= 2 &&
+		   s0.expr.args[0].kind == .REGEX && s0.expr.args[1].kind == .STR &&
+		   s1.kind == .PRINT && len(s1.args) == 1 {
+			needle := s0.expr.args[0].str
+			if len(needle) > 0 && !regex_has_meta(needle) {
+				tfield := 0
+				tok := true
+				if len(s0.expr.args) >= 3 {
+					if s0.expr.args[2].kind == .FIELD_CONST {
+						tfield = s0.expr.args[2].field_idx
+					} else {
+						tok = false
+					}
+				}
+				pfield := -1
+				if s1.args[0].kind == .FIELD_CONST { pfield = s1.args[0].field_idx }
+				if tok && pfield == tfield {
+					plan.kind = .GsubPrint
+					plan.field = tfield
+					plan.needle = needle
+					plan.repl = s0.expr.args[1].str
+					return plan
+				}
+			}
+		}
+	}
+	return plan
+}
+
+// ---------------------------------------------------------------------------
+// Inputs and execution drivers
+// ---------------------------------------------------------------------------
+
+Input :: struct {
+	fd:     posix.FD,
+	has_fd: bool,
+}
+
+// Chunked streaming reader: one reusable 96 KiB buffer, 64 KiB reads.
+STREAM_CHUNK :: 64 * 1024
+// Lines never span chunks except via the oversize (big) path.
+Stream :: struct {
+	buf:           [96 * 1024]u8,
+	big:           [dynamic]u8,
+	n:             int, // valid bytes at buf[0:n], leftover carried at front
+	eof:           bool,
+	returned_total: int, // size of last returned slice
+	returned_limit: int, // complete-lines prefix of last returned slice
+	in_big:        bool,
+}
+
+stream_reset :: proc(st: ^Stream) {
+	st.n = 0
+	st.eof = false
+	st.returned_total = 0
+	st.returned_limit = 0
+	st.in_big = false
+	clear(&st.big)
+}
+
+// Returns (data, limit): only data[:limit] holds complete lines
+// (all of it at EOF). (nil, 0) means exhausted. data is valid until
+// the next stream_chunk call; leftover bytes after limit are carried.
+stream_chunk :: proc(st: ^Stream, fd: posix.FD) -> ([]u8, int) {
+	// Consume previous chunk: carry incomplete tail to front.
+	if st.returned_total > 0 {
+		if st.in_big {
+			carry := st.returned_total - st.returned_limit
+			if carry > 0 {
+				copy(st.buf[:carry], st.big[st.returned_limit:st.returned_total])
+			}
+			st.n = carry
+			clear(&st.big)
+			st.in_big = false
+		} else {
+			carry := st.returned_total - st.returned_limit
+			if carry > 0 && st.returned_limit > 0 {
+				copy(st.buf[:carry], st.buf[st.returned_limit:st.returned_total])
+			}
+			st.n = carry
+		}
+		st.returned_total = 0
+		st.returned_limit = 0
+	}
+	if st.eof && st.n == 0 && !st.in_big { return nil, 0 }
+
+	if !st.eof {
+		if st.n == len(st.buf) - 1 {
+			// Line longer than the whole buffer: accumulate in big.
+			append(&st.big, ..st.buf[:st.n])
+			st.n = 0
+			for {
+				nw := posix.read(fd, raw_data(st.buf[:STREAM_CHUNK]), c.size_t(STREAM_CHUNK))
+				if nw <= 0 {
+					st.eof = true
+					break
+				}
+				append(&st.big, ..st.buf[:int(nw)])
+				last := -1
+				for i := len(st.big) - 1; i >= 0; i -= 1 {
+					if st.big[i] == '\n' { last = i; break }
+				}
+				if last >= 0 { break }
+			}
+			limit := len(st.big)
+			if !st.eof {
+				limit = 0
+				for i := len(st.big) - 1; i >= 0; i -= 1 {
+					if st.big[i] == '\n' { limit = i + 1; break }
+				}
+			}
+			if len(st.big) == 0 { return nil, 0 }
+			st.in_big = true
+			st.returned_total = len(st.big)
+			st.returned_limit = limit
+			if st.eof { append(&st.big, '\n') }
+			return st.big[:], limit
+		}
+		want := STREAM_CHUNK
+		if st.n + want > len(st.buf) - 1 { want = len(st.buf) - 1 - st.n }
+		nw := posix.read(fd, raw_data(st.buf[st.n:st.n + want]), c.size_t(want))
+		if nw <= 0 {
+			st.eof = true
+		} else {
+			st.n += int(nw)
+		}
+	}
+	if st.n == 0 { return nil, 0 }
+	limit := st.n // EOF: final line may lack trailing \n
+	if !st.eof {
+		limit = 0
+		for i := st.n - 1; i >= 0; i -= 1 {
+			if st.buf[i] == '\n' { limit = i + 1; break }
+		}
+	}
+	st.returned_total = st.n
+	st.returned_limit = limit
+	if limit == st.n {
+		st.buf[st.n] = '\n'
+		return st.buf[:st.n + 1], limit
+	}
+	return st.buf[:st.n], limit
+}
+
+// Next position after current line: nl_idx is index of \n or -1 at EOF.
+next_line_pos :: proc(data: []u8, nl_idx: int, from: int, limit: int, nl_vec: #simd[16]u8) -> int {
+	if nl_idx >= 0 { return nl_idx + 1 }
+	next := find_byte_vec(data, from, limit, nl_vec, '\n')
+	if next < 0 { return limit }
+	return next + 1
+}
+
+exec_end_rules :: proc(it: ^Interp) {
+	for r in it.prog.rules {
+		if r.kind == .END && r.action != nil {
+			it.flow = .None
+			exec_stmt(it, r.action)
+			it.flow = .None
+		}
+	}
+}
+
+exec_begin_rules :: proc(it: ^Interp) {
+	interp_set_record(it, "")
+	for r in it.prog.rules {
+		if r.kind == .BEGIN && r.action != nil {
+			it.flow = .None
+			exec_stmt(it, r.action)
+			it.flow = .None
+		}
+	}
+}
+
+cmp_apply :: proc(op: CmpOp, c: int) -> bool {
+	switch op {
+	case .EQ: return c == 0
+	case .NE: return c != 0
+	case .LT: return c < 0
+	case .LE: return c <= 0
+	case .GT: return c > 0
+	case .GE: return c >= 0
+	}
+	return false
+}
+
+// Evaluate one field comparison directly on a zero-copy slice.
+fast_field_cmp :: proc(field_s: string, cmp: ^FieldCmp) -> bool {
+	c := 0
+	if cmp.is_num {
+		if cmp.lit_is_int {
+			if iv, ok := parse_fast_i64(field_s); ok {
+				if iv < cmp.lit_i { c = -1 } else if iv > cmp.lit_i { c = 1 } else { c = 0 }
+				return cmp_apply(cmp.op, c)
+			}
+		}
+		if fv, _, _, ok := parse_num_string(field_s); ok {
+			lf := cmp.lit_f
+			if fv < lf { c = -1 } else if fv > lf { c = 1 } else { c = 0 }
+			return cmp_apply(cmp.op, c)
+		}
+		c = strings.compare(field_s, cmp.lit_num_str)
+		return cmp_apply(cmp.op, c)
+	}
+	c = strings.compare(field_s, cmp.lit_s)
+	return cmp_apply(cmp.op, c)
+}
+
+write_repl_literal_to_out :: proc(repl: string, needle: string) {
+	i := 0
+	for i < len(repl) {
+		c := repl[i]
+		i += 1
+		if c == '&' {
+			out_str(needle)
+		} else if c == '\\' && i < len(repl) {
+			out_byte(repl[i])
+			i += 1
+		} else {
+			out_byte(c)
+		}
+	}
+}
+
+// Run a detected fast plan over all inputs. Returns true if executed.
+// Caller has already run BEGIN rules; this runs END rules itself
+// (except FreqMap, which writes sorted output directly).
+run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
+	if !it.fs_single { return false }
+	fs := it.fs_byte
+	switch plan.kind {
+	case .SumField:
+		seed, has_seed := it.vars[plan.var_name]
+		acc_i: i64 = 0
+		acc_f: f64 = 0
+		is_float := false
+		if has_seed && seed.kind == .Num && !seed.is_int {
+			is_float = true
+			acc_f = seed.f
+		} else {
+			acc_i = val_i64(seed)
+			acc_f = f64(acc_i)
+		}
+		st: Stream
+		for inp in inputs {
+			stream_reset(&st)
+			for {
+				data, limit := stream_chunk(&st, inp.fd)
+				if limit == 0 { if len(data) == 0 { break } }
+				pos := 0
+				for pos < limit {
+					cur := pos
+					missing := false
+					if plan.field == 0 {
+						// whole line is the field; leave cur at pos
+					} else {
+						for f := 1; f < plan.field; f += 1 {
+							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
+							if data[cur] == '\n' { missing = true; break }
+							cur += 1
+						}
+					}
+					if missing {
+						pos = cur + 1
+						continue
+					}
+					// Inline plain-integer parse from cur.
+					p := cur
+					neg := false
+					if data[p] == '+' || data[p] == '-' {
+						neg = data[p] == '-'
+						p += 1
+					}
+					dstart := p
+					v: u64 = 0
+					overflow := false
+					lim: u64 = 9223372036854775808 if neg else 9223372036854775807
+					for data[p] >= '0' && data[p] <= '9' {
+						d := u64(data[p] - '0')
+						if !overflow {
+							if v > (lim - d) / 10 { overflow = true } else { v = v * 10 + d }
+						}
+						p += 1
+					}
+					fe := p
+					if p > dstart && !overflow && (data[p] == '\n' || (plan.field > 0 && data[p] == fs)) {
+						iv: i64 = transmute(i64)(~v + 1) if neg else i64(v)
+						if neg && v == 0 { iv = 0 }
+						if !is_float {
+							acc_i += iv
+						} else {
+							acc_f += f64(iv)
+						}
+						_ = fe
+					} else {
+						// Fallback: field slice cur..fe via first fs/nl.
+						fe = cur
+						if plan.field == 0 {
+							for data[fe] != '\n' { fe += 1 }
+						} else {
+							for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+						}
+						s := string(data[cur:fe])
+						if !is_float {
+							if iv, ok2 := parse_fast_i64(s); ok2 {
+								acc_i += iv
+							} else if fv, _, _, ok3 := parse_num_string(s); ok3 {
+								acc_f = f64(acc_i) + fv
+								is_float = true
+							}
+						} else {
+							fv, _, _, ok3 := parse_num_string(s)
+							if ok3 { acc_f += fv }
+						}
+						p = fe
+					}
+					for data[p] != '\n' { p += 1 }
+					pos = p + 1
+				}
+				if len(data) == 0 { break }
+			}
+		}
+		if is_float {
+			it.vars[plan.var_name] = v_num_f(acc_f)
+		} else {
+			it.vars[plan.var_name] = v_num_i(acc_i)
+		}
+		exec_end_rules(it)
+		return true
+	case .FilterCount:
+		seed := it.vars[plan.var_name]
+		count := val_i64(seed)
+		// Ascending field order so each line is scanned once, forward.
+		order: [32]int
+		norder := len(plan.cmps)
+		sorted_ok := norder <= len(order)
+		if sorted_ok { for i in 0..<norder { order[i] = i } }
+		if sorted_ok {
+			for a in 1..<norder {
+				for b := a; b > 0 && plan.cmps[order[b]].field < plan.cmps[order[b - 1]].field; b -= 1 {
+					t := order[b]; order[b] = order[b - 1]; order[b - 1] = t
+				}
+			}
+			for i in 0..<norder {
+				if plan.cmps[order[i]].field == 0 { sorted_ok = false }
+			}
+		}
+		st: Stream
+		for inp in inputs {
+			stream_reset(&st)
+			for {
+				data, limit := stream_chunk(&st, inp.fd)
+				if len(data) == 0 { break }
+				pos := 0
+				for pos < limit {
+					if !sorted_ok {
+						le := pos
+						for data[le] != '\n' { le += 1 }
+						pass := true
+						for ci in 0..<len(plan.cmps) {
+							cmp := &plan.cmps[ci]
+							field_s := ""
+							if cmp.field == 0 {
+								field_s = string(data[pos:le])
+							} else {
+								fs_start := pos
+								miss := false
+								for f := 1; f < cmp.field; f += 1 {
+									for fs_start < le && data[fs_start] != fs { fs_start += 1 }
+									if fs_start >= le { miss = true; break }
+									fs_start += 1
+								}
+								if !miss {
+									fe2 := fs_start
+									for fe2 < le && data[fe2] != fs { fe2 += 1 }
+									field_s = string(data[fs_start:fe2])
+								}
+							}
+							if !fast_field_cmp(field_s, cmp) { pass = false; break }
+						}
+						if pass { count += plan.delta }
+						pos = le + 1
+						continue
+					}
+					cur := pos
+					cur_field := 1
+					pass := true
+					line_done := false
+					for oi in 0..<norder {
+						cmp := &plan.cmps[order[oi]]
+						if line_done {
+							if !fast_field_cmp("", cmp) { pass = false; break }
+							continue
+						}
+						// Advance cur to cmp.field start (scalar scan).
+						missing := false
+						for cur_field < cmp.field {
+							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
+							if data[cur] == '\n' { missing = true; break }
+							cur += 1
+							cur_field += 1
+						}
+						if missing {
+							if !fast_field_cmp("", cmp) { pass = false; break }
+							line_done = true
+							continue
+						}
+						fe := cur
+						for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+						// Inline compare on data[cur:fe]: length+first-byte
+						// reject for string EQ, inline integer parse otherwise.
+						cmp_pass := false
+						if cmp.is_num && cmp.lit_is_int {
+							pp := cur
+							neg2 := false
+							if data[pp] == '+' || data[pp] == '-' {
+								neg2 = data[pp] == '-'
+								pp += 1
+							}
+							ds := pp
+							vv: u64 = 0
+							overflow2 := false
+							lim2: u64 = 9223372036854775808 if neg2 else 9223372036854775807
+							for data[pp] >= '0' && data[pp] <= '9' {
+								d2 := u64(data[pp] - '0')
+								if !overflow2 {
+									if vv > (lim2 - d2) / 10 { overflow2 = true } else { vv = vv * 10 + d2 }
+								}
+								pp += 1
+							}
+							if pp > ds && pp == fe && !overflow2 {
+								iv2: i64 = transmute(i64)(~vv + 1) if neg2 else i64(vv)
+								if neg2 && vv == 0 { iv2 = 0 }
+								cc := 0
+								if iv2 < cmp.lit_i { cc = -1 } else if iv2 > cmp.lit_i { cc = 1 }
+								cmp_pass = cmp_apply(cmp.op, cc)
+							} else {
+								cmp_pass = fast_field_cmp(string(data[cur:fe]), cmp)
+							}
+						} else if !cmp.is_num && cmp.op == .EQ {
+							lit := cmp.lit_s
+							flen := fe - cur
+							if flen == len(lit) && (flen == 0 || data[cur] == lit[0]) {
+								cmp_pass = true
+								for j := 1; j < flen; j += 1 {
+									if data[cur + j] != lit[j] { cmp_pass = false; break }
+								}
+							}
+						} else {
+							cmp_pass = fast_field_cmp(string(data[cur:fe]), cmp)
+						}
+						if !cmp_pass {
+							pass = false
+							// Skip straight to \n without scanning later fields.
+							cur = fe
+							break
+						}
+						if data[fe] == '\n' {
+							line_done = true
+							cur = fe
+						} else {
+							cur = fe + 1
+							cur_field = cmp.field + 1
+						}
+					}
+					if pass { count += plan.delta }
+					for data[cur] != '\n' { cur += 1 }
+					pos = cur + 1
+				}
+			}
+		}
+		it.vars[plan.var_name] = v_num_i(count)
+		exec_end_rules(it)
+		return true
+	case .FreqMap:
+		fm := fm_init(1024)
+		st: Stream
+		for inp in inputs {
+			stream_reset(&st)
+			for {
+				data, limit := stream_chunk(&st, inp.fd)
+				if len(data) == 0 { break }
+				pos := 0
+				for pos < limit {
+					cur := pos
+					missing := false
+					if plan.field > 0 {
+						for f := 1; f < plan.field; f += 1 {
+							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
+							if data[cur] == '\n' { missing = true; break }
+							cur += 1
+						}
+					}
+					if missing {
+						fm_inc(&fm, "")
+						pos = cur + 1
+						continue
+					}
+					fe := cur
+					if plan.field == 0 {
+						for data[fe] != '\n' { fe += 1 }
+					} else {
+						for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+					}
+					// Inline FNV-1a hash + open-addressed probe; clone on insert.
+					{
+						key := string(data[cur:fe])
+						if fm.count * 10 > fm.cap * 7 { fm_grow(&fm) }
+						mask := u64(fm.cap - 1)
+						h: u64 = 1469598103934665603
+						for i := cur; i < fe; i += 1 {
+							h ~= u64(data[i])
+							h *= 1099511628211
+						}
+						h ~= h >> 33
+						h *= 0xff51afd7ed558ccd
+						h ~= h >> 33
+						slot := int(h & mask)
+						for {
+							if !fm.used[slot] {
+								fm.used[slot] = true
+								fm.keys[slot] = strings.clone(key) if len(key) > 0 else ""
+								fm.vals[slot] = 1
+								fm.count += 1
+								break
+							}
+							if fm.keys[slot] == key {
+								fm.vals[slot] += 1
+								break
+							}
+							slot = int((u64(slot) + 1) & mask)
+						}
+					}
+					for data[fe] != '\n' { fe += 1 }
+					pos = fe + 1
+				}
+			}
+		}
+		keys := make([dynamic]string, 0, fm.count)
+		// Recover values by key lookup through a temporary flat scan:
+		// collect keys, sort, then scan slots for each key via stored index.
+		slot_of_key := make(map[string]int)
+		for idx := 0; idx < fm.cap; idx += 1 {
+			if fm.used[idx] {
+				append(&keys, fm.keys[idx])
+				slot_of_key[fm.keys[idx]] = idx
+			}
+		}
+		sort_strings(keys[:])
+		ofs := ofs_string(it)
+		for k in keys {
+			out_str(k)
+			out_str(ofs)
+			out_str(val_str(v_num_i(fm.vals[slot_of_key[k]])))
+			out_byte('\n')
+		}
+		return true
+	case .GsubPrint:
+		needle := plan.needle
+		repl := plan.repl
+		repl_plain := true
+		for i := 0; i < len(repl); i += 1 {
+			if repl[i] == '&' || repl[i] == '\\' { repl_plain = false; break }
+		}
+		st: Stream
+		for inp in inputs {
+			stream_reset(&st)
+			for {
+				data, limit := stream_chunk(&st, inp.fd)
+				if len(data) == 0 { break }
+				pos := 0
+				for pos < limit {
+					cur := pos
+					missing := false
+					if plan.field > 0 {
+						for f := 1; f < plan.field; f += 1 {
+							for data[cur] != fs && data[cur] != '\n' { cur += 1 }
+							if data[cur] == '\n' { missing = true; break }
+							cur += 1
+						}
+					}
+					fe := cur
+					if !missing {
+						if plan.field == 0 {
+							for data[fe] != '\n' { fe += 1 }
+						} else {
+							for data[fe] != fs && data[fe] != '\n' { fe += 1 }
+						}
+					}
+					// Copy/replace literal needle directly into out buffer.
+					{
+						run_start := cur
+						q := cur
+						for q < fe {
+							if data[q] == needle[0] && q + len(needle) <= fe {
+								matched := true
+								for j := 1; j < len(needle); j += 1 {
+									if data[q + j] != needle[j] { matched = false; break }
+								}
+								if matched {
+									if q > run_start {
+										if g_out.n + (q - run_start) > len(g_out.buf) { out_flush() }
+										if g_out.n + (q - run_start) <= len(g_out.buf) {
+											copy(g_out.buf[g_out.n:g_out.n + (q - run_start)], data[run_start:q])
+											g_out.n += q - run_start
+										} else { out_write(data[run_start:q]) }
+									}
+									if repl_plain {
+										if len(repl) > 0 {
+											if g_out.n + len(repl) > len(g_out.buf) { out_flush() }
+											if g_out.n + len(repl) <= len(g_out.buf) {
+												copy(g_out.buf[g_out.n:g_out.n + len(repl)], transmute([]u8)repl)
+												g_out.n += len(repl)
+											} else { out_str(repl) }
+										}
+									} else {
+										write_repl_literal_to_out(repl, needle)
+									}
+									q += len(needle)
+									run_start = q
+									continue
+								}
+							}
+							q += 1
+						}
+						if fe > run_start {
+							if g_out.n + (fe - run_start) > len(g_out.buf) { out_flush() }
+							if g_out.n + (fe - run_start) <= len(g_out.buf) {
+								copy(g_out.buf[g_out.n:g_out.n + (fe - run_start)], data[run_start:fe])
+								g_out.n += fe - run_start
+							} else { out_write(data[run_start:fe]) }
+						}
+					}
+					out_byte('\n')
+					for data[fe] != '\n' { fe += 1 }
+					pos = fe + 1
+				}
+			}
+		}
+		exec_end_rules(it)
+		return true
+	case .None:
+		return false
+	}
+	return false
+}
+
+run_general :: proc(it: ^Interp, inputs: []Input) {
+	nr: i64 = 0
+	nl_vec := simd_vec('\n')
+	st: Stream
+	for inp in inputs {
+		stream_reset(&st)
+		for {
+			data, limit := stream_chunk(&st, inp.fd)
+			if len(data) == 0 { break }
+			pos := 0
+			for pos < limit {
+				nl := find_byte_vec(data, pos, limit, nl_vec, '\n')
+				le := limit
+				if nl >= 0 { le = nl }
+				// Clone: chunk buffer is overwritten, but fields/record
+				// slices may be retained in vars/arrays by user code.
+				rec := strings.clone(string(data[pos:le])) if le > pos else ""
+				nr += 1
+				interp_set_record(it, rec)
+				it.vars["NR"] = v_num_i(nr)
+				for r in it.prog.rules {
+					if r.kind != .MAIN { continue }
+					it.flow = .None
+					if r.pattern != nil && !truthy(eval_expr(it, r.pattern)) { continue }
+					if r.action == nil {
+						out_str(it.record)
+						out_byte('\n')
+					} else {
+						exec_stmt(it, r.action)
+					}
+					if it.flow == .Next { break }
+				}
+				it.flow = .None
+				pos = next_line_pos(data, nl, le, limit, nl_vec)
+			}
+		}
+	}
+	exec_end_rules(it)
+}
+
+// ---------------------------------------------------------------------------
+// Input loading (streaming via posix.read, no mmap)
+// ---------------------------------------------------------------------------
+
+load_stdin :: proc() -> Input {
+	return Input{fd = posix.STDIN_FILENO, has_fd = false}
+}
+
+load_file :: proc(path: string) -> Input {
+	if path == "-" { return load_stdin() }
+	cpath := strings.clone_to_cstring(path)
+	fd := posix.open(cpath, {})
+	if int(fd) < 0 {
+		out_flush()
+		write_stderr("oawk: cannot open ")
+		write_stderr(path)
+		write_stderr("\n")
+		os.exit(1)
+	}
+	return Input{fd = fd, has_fd = true}
+}
+
+close_inputs :: proc(inputs: []Input) {
+	for inp in inputs {
+		if inp.has_fd {
+			_ = posix.close(inp.fd)
+		}
+	}
+}
+
+unescape_arg :: proc(s: string) -> string {
+	if !strings.contains(s, "\\") { return s }
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		i += 1
+		if c == '\\' && i < len(s) {
+			strings.write_byte(&sb, unescape_char(s[i]))
+			i += 1
+		} else {
+			strings.write_byte(&sb, c)
+		}
+	}
+	return strings.to_string(sb)
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+VAssign :: struct {
+	name: string,
+	val:  string,
+}
+
+main :: proc() {
+	args := os.args
+	fs := " "
+	fast_enabled := true
+	program_src := ""
+	have_program := false
+	files := make([dynamic]string, 0, 4)
+	vassigns := make([dynamic]VAssign, 0, 4)
+
+	i := 1
+	for i < len(args) {
+		a := args[i]
+		if have_program {
+			append(&files, a)
+			i += 1
+			continue
+		}
+		if a == "--no-fast" {
+			fast_enabled = false
+			i += 1
+			continue
+		}
+		if a == "-F" {
+			if i + 1 < len(args) {
+				fs = unescape_arg(args[i + 1])
+				i += 2
+			} else {
+				i += 1
+			}
+			continue
+		}
+		if len(a) > 2 && a[0] == '-' && a[1] == 'F' {
+			fs = unescape_arg(a[2:])
+			i += 1
+			continue
+		}
+		if a == "-v" && i + 1 < len(args) {
+			kv := args[i + 1]
+			eq := strings.index(kv, "=")
+			if eq >= 0 {
+				append(&vassigns, VAssign{name = kv[:eq], val = unescape_arg(kv[eq + 1:])})
+			}
+			i += 2
+			continue
+		}
+		if a == "--" {
+			i += 1
+			continue
+		}
+		program_src = a
+		have_program = true
+		i += 1
+	}
+
+	if !have_program {
+		write_stderr("usage: oawk [-Fsep] [--no-fast] program [file ...]\n")
+		os.exit(1)
+	}
+
+	prog := parse_program(program_src)
+	plan := FastPlan{kind = .None}
+	if fast_enabled { plan = detect_fast(&prog) }
+
+	it := interp_init(&prog, fs)
+	for va in vassigns {
+		// Route through assign_to semantics for FS handling.
+		it.vars[va.name] = v_field(va.val)
+		if va.name == "FS" {
+			it.fs = va.val
+			if len(va.val) == 1 {
+				it.fs_default = false
+				it.fs_single = true
+				it.fs_byte = va.val[0]
+			}
+		}
+	}
+	analyze_program(&it)
+
+	exec_begin_rules(&it)
+
+	inputs := make([dynamic]Input, 0, 4)
+	if len(files) == 0 {
+		append(&inputs, load_stdin())
+	} else {
+		for f in files { append(&inputs, load_file(f)) }
+	}
+
+	ran_fast := false
+	if fast_enabled && plan.kind != .None {
+		ran_fast = run_fast(&it, &plan, inputs[:])
+	}
+	if !ran_fast {
+		run_general(&it, inputs[:])
+	}
+
+	out_flush()
+	close_inputs(inputs[:])
+}
+
