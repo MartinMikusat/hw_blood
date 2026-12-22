@@ -2749,11 +2749,14 @@ pread_chunk :: proc(fd: c.int, cur_off: ^i64, end_off: i64, buf: []u8, carry: ^i
 // returns (line_start, 1) at the first line it cannot handle fast; the
 // caller runs its original per-line slow path for that one line, then
 // resumes the leaf. acc/cnt/entry mutation is via pointer params.
-sum_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, field: int, fs: u8, acc: ^i64) -> (next_pos: int, status: int) #no_bounds_check {
+sum_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, field: int, fs: u8, nl_ch: u8, acc: ^i64) -> (next_pos: int, status: int) #no_bounds_check {
 	v_fs_arr: [16]u8
 	for &x in v_fs_arr { x = fs }
 	v_fs := transmute(#simd[16]u8)v_fs_arr
-	v_nl: #simd[16]u8 = '\n'
+	v_nl_arr: [16]u8
+	for &x in v_nl_arr { x = nl_ch }
+	v_nl := transmute(#simd[16]u8)v_nl_arr
+	a := acc^
 	pos := start_pos
 	for pos < limit {
 		cur := pos
@@ -2766,7 +2769,7 @@ sum_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, field: int, fs: u8,
 			}
 		}
 		if missing { pos = cur + 1; continue }
-		if acc^ > 4000000000000000000 || acc^ < -4000000000000000000 { return pos, 1 }
+		if a > 4000000000000000000 || a < -4000000000000000000 { acc^ = a; return pos, 1 }
 		p := cur
 		neg := false
 		b0 := d[p]
@@ -2781,13 +2784,14 @@ sum_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, field: int, fs: u8,
 		}
 		digits := p - dstart
 		end_b := d[p]
-		if digits == 0 || digits > 18 { return pos, 1 }
-		if end_b != '\n' && !(field > 0 && end_b == fs) { return pos, 1 }
+		if digits == 0 || digits > 18 { acc^ = a; return pos, 1 }
+		if end_b != '\n' && !(field > 0 && end_b == fs) { acc^ = a; return pos, 1 }
 		iv: i64 = transmute(i64)(~v + 1) if neg else i64(v)
 		if neg && v == 0 { iv = 0 }
-		acc^ += iv
+		a += iv
 		if end_b == '\n' { pos = p + 1 } else { pos = find_nl_simd(d, p, v_nl) + 1 }
 	}
+	acc^ = a
 	return pos, 0
 }
 
@@ -2806,7 +2810,7 @@ fast_sum_range :: proc(w: ^Awk_Worker) {
 		d := raw_data(data)
 		pos := 0
 		for pos < limit {
-			npos, lstat := sum_chunk_leaf(d, pos, limit, plan.field, w.fs, &acc)
+			npos, lstat := sum_chunk_leaf(d, pos, limit, plan.field, w.fs, '\n', &acc)
 			pos = npos
 			if lstat == 0 { break }
 			cur := pos
@@ -2864,11 +2868,14 @@ fast_sum_range :: proc(w: ^Awk_Worker) {
 	w.need_fallback = need
 }
 
-filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan, order: ^[32]int, norder: int, lit_lens: ^[32]int, lit_u32s: ^[32]u32, lit_ptrs: ^[32][^]u8, fs: u8, cnt: ^i64) -> (next_pos: int, status: int) #no_bounds_check {
+filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan, order: ^[32]int, norder: int, lit_lens: ^[32]int, lit_u32s: ^[32]u32, lit_ptrs: ^[32][^]u8, fs: u8, nl_ch: u8, cnt: ^i64) -> (next_pos: int, status: int) #no_bounds_check {
 	v_fs_arr: [16]u8
 	for &x in v_fs_arr { x = fs }
 	v_fs := transmute(#simd[16]u8)v_fs_arr
-	v_nl: #simd[16]u8 = '\n'
+	v_nl_arr: [16]u8
+	for &x in v_nl_arr { x = nl_ch }
+	v_nl := transmute(#simd[16]u8)v_nl_arr
+	c := cnt^
 	pos := start_pos
 	for pos < limit {
 		cur := pos
@@ -2877,7 +2884,7 @@ filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan,
 		line_done := false
 		for oi in 0 ..< norder {
 			cmp := &plan.cmps[order^[oi]]
-			if line_done { return pos, 1 }
+			if line_done { cnt^ = c; return pos, 1 }
 			missing := false
 			for cur_field < cmp.field {
 				cur = skip_field_simd(d, cur, v_fs, v_nl)
@@ -2885,7 +2892,7 @@ filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan,
 				cur += 1
 				cur_field += 1
 			}
-			if missing { return pos, 1 }
+			if missing { cnt^ = c; return pos, 1 }
 			fe := skip_field_simd(d, cur, v_fs, v_nl)
 			cmp_pass := false
 			if cmp.is_num && cmp.lit_is_int {
@@ -2915,7 +2922,7 @@ filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan,
 					case .GT: cmp_pass = cc > 0
 					case .GE: cmp_pass = cc >= 0
 					}
-				} else { return pos, 1 }
+				} else { cnt^ = c; return pos, 1 }
 			} else if !cmp.is_num && cmp.op == .EQ {
 				flen := fe - cur
 				lit_len := lit_lens^[oi]
@@ -2938,13 +2945,14 @@ filter_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, plan: ^FastPlan,
 						}
 					}
 				}
-			} else { return pos, 1 }
+			} else { cnt^ = c; return pos, 1 }
 			if !cmp_pass { pass = false; cur = fe; break }
 			if d[fe] == '\n' { line_done = true; cur = fe } else { cur = fe + 1; cur_field = cmp.field + 1 }
 		}
-		if pass { cnt^ += plan.delta }
+		if pass { c += plan.delta }
 		if d[cur] == '\n' { pos = cur + 1 } else { pos = find_nl_simd(d, cur, v_nl) + 1 }
 	}
+	cnt^ = c
 	return pos, 0
 }
 
@@ -2993,7 +3001,7 @@ fast_filter_range :: proc(w: ^Awk_Worker) {
 		pos := 0
 		for pos < limit {
 			if sorted_ok {
-				npos, lstat := filter_chunk_leaf(d, pos, limit, plan, &order, norder, &lit_lens, &lit_u32s, &lit_ptrs, w.fs, &cnt)
+				npos, lstat := filter_chunk_leaf(d, pos, limit, plan, &order, norder, &lit_lens, &lit_u32s, &lit_ptrs, w.fs, '\n', &cnt)
 				pos = npos
 				if lstat == 0 { break }
 			}
@@ -3068,11 +3076,14 @@ fast_filter_range :: proc(w: ^Awk_Worker) {
 	w.cnt = cnt
 }
 
-freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field: int, fs: u8, entries: [^]FreqEntry, mask: u64, count: int, mru_idx: ^int) -> (next_pos: int, status: int) #no_bounds_check {
+freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field: int, fs: u8, nl_ch: u8, entries: [^]FreqEntry, mask: u64, count: int, mru_idx: ^int) -> (next_pos: int, status: int) #no_bounds_check {
 	v_fs_arr: [16]u8
 	for &x in v_fs_arr { x = fs }
 	v_fs := transmute(#simd[16]u8)v_fs_arr
-	v_nl: #simd[16]u8 = '\n'
+	v_nl_arr: [16]u8
+	for &x in v_nl_arr { x = nl_ch }
+	v_nl := transmute(#simd[16]u8)v_nl_arr
+	mru := mru_idx^
 	pos := start_pos
 	for pos < limit {
 		cur := pos
@@ -3084,13 +3095,13 @@ freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field:
 				cur += 1
 			}
 		}
-		if missing { return pos, 1 }
+		if missing { mru_idx^ = mru; return pos, 1 }
 		fe := cur
 		if field == 0 { fe = find_nl_simd(d, fe, v_nl) } else { fe = skip_field_simd(d, fe, v_fs, v_nl) }
 		klen := fe - cur
-		if klen > 8 { return pos, 1 }
-		if count * 10 > (int(mask) + 1) * 7 { return pos, 1 }
-		if cur + 8 > total { return pos, 1 }
+		if klen > 8 { mru_idx^ = mru; return pos, 1 }
+		if count * 10 > (int(mask) + 1) * 7 { mru_idx^ = mru; return pos, 1 }
+		if cur + 8 > total { mru_idx^ = mru; return pos, 1 }
 		word: u64 = 0
 		if klen == 8 {
 			word = intrinsics.unaligned_load((^u64)(&d[cur]))
@@ -3102,8 +3113,8 @@ freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field:
 		h *= 0xff51afd7ed558ccd
 		h ~= h >> 33
 		hit := false
-		if mru_idx^ >= 0 {
-			me := &entries[mru_idx^]
+		if mru >= 0 {
+			me := &entries[mru]
 			if me.used && me.hash == h && me.key_word == word && len(me.key) == klen {
 				me.val += 1
 				hit = true
@@ -3113,10 +3124,10 @@ freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field:
 			slot := int(h & mask)
 			for {
 				e := &entries[slot]
-				if !e.used { return pos, 1 }
+				if !e.used { mru_idx^ = mru; return pos, 1 }
 				if e.hash == h && e.key_word == word && len(e.key) == klen {
 					e.val += 1
-					mru_idx^ = slot
+					mru = slot
 					break
 				}
 				slot = int((u64(slot) + 1) & mask)
@@ -3124,6 +3135,7 @@ freq_chunk_leaf :: proc(d: [^]u8, start_pos: int, limit: int, total: int, field:
 		}
 		if d[fe] == '\n' { pos = fe + 1 } else { pos = find_nl_simd(d, fe + 1, v_nl) + 1 }
 	}
+	mru_idx^ = mru
 	return pos, 0
 }
 
@@ -3142,7 +3154,7 @@ fast_freq_range :: proc(w: ^Awk_Worker) {
 		d := raw_data(data)
 		pos := 0
 		for pos < limit {
-			npos, lstat := freq_chunk_leaf(d, pos, limit, len(data), plan.field, w.fs, raw_data(w.fm.entries), u64(w.fm.cap - 1), w.fm.count, &mru_idx)
+			npos, lstat := freq_chunk_leaf(d, pos, limit, len(data), plan.field, w.fs, '\n', raw_data(w.fm.entries), u64(w.fm.cap - 1), w.fm.count, &mru_idx)
 			pos = npos
 			if lstat == 0 { break }
 			mru_idx = -1
@@ -3183,14 +3195,16 @@ fast_freq_range :: proc(w: ^Awk_Worker) {
 // stream_chunk), so the 16-byte NEON load at any q < fe <= limit is
 // in bounds; a hit at or past fe is clamped to fe.
 gsub_chunk_leaf :: proc(
-	d: [^]u8, start_pos: int, limit: int, field: int, fs: u8,
+	d: [^]u8, start_pos: int, limit: int, field: int, fs: u8, nl_ch: u8,
 	n0, n1, n2, r0, r1, r2: u8,
 	out_ptr: [^]u8, out_cap: int, out_n_ptr: ^int,
 ) -> (next_pos: int, status: int) #no_bounds_check {
 	v_fs_arr: [16]u8
 	for &x in v_fs_arr { x = fs }
 	v_fs := transmute(#simd[16]u8)v_fs_arr
-	v_nl: #simd[16]u8 = '\n'
+	v_nl_arr: [16]u8
+	for &x in v_nl_arr { x = nl_ch }
+	v_nl := transmute(#simd[16]u8)v_nl_arr
 	v_n0_arr: [16]u8
 	for &x in v_n0_arr { x = n0 }
 	v_n0 := transmute(#simd[16]u8)v_n0_arr
@@ -3303,7 +3317,7 @@ fast_gsub_range :: proc(w: ^Awk_Worker) {
 			if cap(out^) == 0 { reserve(out, limit + 16) }
 			for pos < limit {
 				if cap(out^) > len(out^) { _ = non_zero_resize(out, cap(out^)) }
-				npos, lstat := gsub_chunk_leaf(d, pos, limit, plan.field, w.fs, n0, n1, n2, r0, r1, r2, raw_data(out^[:]), cap(out^), &out_n)
+				npos, lstat := gsub_chunk_leaf(d, pos, limit, plan.field, w.fs, '\n', n0, n1, n2, r0, r1, r2, raw_data(out^[:]), cap(out^), &out_n)
 				pos = npos
 				if lstat == 0 { break }
 				_ = non_zero_resize(out, out_n)
@@ -3516,7 +3530,7 @@ run_fast_sum :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no_
 				pos := 0
 				for pos < limit {
 					if !is_float {
-						npos, lstat := sum_chunk_leaf(d, pos, limit, plan.field, fs, &acc_i)
+						npos, lstat := sum_chunk_leaf(d, pos, limit, plan.field, fs, '\n', &acc_i)
 						pos = npos
 						if lstat == 0 { break }
 					}
@@ -3695,7 +3709,7 @@ run_fast_filter :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #
 				pos := 0
 				for pos < limit {
 					if sorted_ok {
-						npos, lstat := filter_chunk_leaf(d, pos, limit, plan, &order, norder, &lit_lens, &lit_u32s, &lit_ptrs, fs, &count)
+						npos, lstat := filter_chunk_leaf(d, pos, limit, plan, &order, norder, &lit_lens, &lit_u32s, &lit_ptrs, fs, '\n', &count)
 						pos = npos
 						if lstat == 0 { break }
 					}
@@ -3876,7 +3890,7 @@ run_fast_freq :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 				d := raw_data(data)
 				pos := 0
 				for pos < limit {
-					npos, lstat := freq_chunk_leaf(d, pos, limit, len(data), plan.field, fs, entries, mask, fm.count, &mru_slot)
+					npos, lstat := freq_chunk_leaf(d, pos, limit, len(data), plan.field, fs, '\n', entries, mask, fm.count, &mru_slot)
 					pos = npos
 					if lstat == 0 { break }
 					cur := pos
@@ -4110,13 +4124,13 @@ run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 				pos := 0
 				for pos < limit {
 					if repl_plain && nlen == 3 && rlen == 3 && plan.field > 0 {
-						npos, lstat := gsub_chunk_leaf(d, pos, limit, plan.field, fs, n0, n1, n2, r0, r1, r2, out_ptr, out_cap, &out_n)
+						npos, lstat := gsub_chunk_leaf(d, pos, limit, plan.field, fs, '\n', n0, n1, n2, r0, r1, r2, out_ptr, out_cap, &out_n)
 						pos = npos
 						if lstat == 0 { break }
 						g_out.n = out_n
 						out_flush()
 						out_n = 0
-						npos2, lstat2 := gsub_chunk_leaf(d, pos, limit, plan.field, fs, n0, n1, n2, r0, r1, r2, out_ptr, out_cap, &out_n)
+						npos2, lstat2 := gsub_chunk_leaf(d, pos, limit, plan.field, fs, '\n', n0, n1, n2, r0, r1, r2, out_ptr, out_cap, &out_n)
 						pos = npos2
 						if lstat2 == 0 { break }
 						// Line still exceeds the empty buffer: fall
