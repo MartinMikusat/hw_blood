@@ -800,7 +800,7 @@ bt_seq :: proc(m: ^Matcher, seq: []^Node, index, pos: int, k: ^Cont) -> bool {
 
 bt_line :: proc(m: ^Matcher, line: []u8) -> bool {
 	m.line = line
-	m.steps = 1_000_000
+	m.steps = 1_000_000 + len(line) * 16
 	accept := Cont{kind = .Accept}
 	anchored := len(m.root.alts) == 1 && len(m.root.alts[0]) > 0 && m.root.alts[0][0].kind == .Bol
 	for start in 0 ..= len(line) {
