@@ -1,0 +1,154 @@
+namespace server_blood
+
+const PORT: u16 = 18085
+const WORKERS: u64 = 2
+const BATCH_MAX: u64 = 32
+const RESP: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!"
+const RBUF_LEN: u64 = 16384
+const CRLFCRLF: u32 = 0x0a0d0a0d
+
+fn make_ep_entry(events: u32, fd: i32) -> std.os.EpollEntry {
+    // x86_64 struct epoll_event is packed 12 bytes: events (u32), data.u64 (lo u32, hi u32)
+    std.os.EpollEntry { words: [events, fd.to_u32(), 0, 0] }
+}
+
+fn load_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+fn close_raw(raw_fd: i32) needs { std.os.Libc } {
+    let f = std.os.from_raw(raw_fd)
+    std.os.close_quiet(move f)
+}
+
+fn make_batch_buf() -> Vec<u8> {
+    let rb = std.bytes.of_str(RESP)
+    let rblen = rb.len()
+    let out = Vec.with_capacity<u8>(BATCH_MAX * rblen)
+    let i: u64 = 0
+    while i < BATCH_MAX {
+        let j: u64 = 0
+        while j < rblen {
+            out.push(rb[j])
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn worker(wid: u64) -> i64 needs { std.os.EpollSys, std.os.Libc } {
+    let _ = wid
+    let listener = try { std.os.tcp_listen_reuseport(0, PORT, 4096)? } catch { std.os.Errno { .. } => return -1 }
+    let _ = std.os.set_nonblocking(listener) ?? ()
+    let listen_raw = std.os.into_raw(move listener)
+    let epfd = try { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } catch { std.os.Errno { .. } => {
+        close_raw(listen_raw)
+        return -2
+    } }
+
+    let lev = make_ep_entry(std.os.EPOLLIN | std.os.EPOLLET, listen_raw)
+    let _ = std.os.EpollSys.epoll_ctl(epfd, std.os.EPOLL_CTL_ADD, listen_raw, lev) ?? 0
+
+    let events = std.os.EpollEvents { words: [0; 256] }
+    let rbuf = Vec.with_capacity<u8>(RBUF_LEN)
+    let k: u64 = 0
+    while k < RBUF_LEN {
+        rbuf.push(0)
+        k += 1
+    }
+    let batch_buf = make_batch_buf()
+    let rslice_len = std.bytes.of_str(RESP).len()
+    let bslice = batch_buf.view_of()
+    let resp_slice = bslice[0..rslice_len]
+
+    let active = true
+    while active {
+        let n = std.os.EpollSys.epoll_wait(epfd, mut events, 64, -1) ?? -1
+        if n <= 0 {
+            continue
+        }
+        let i: i32 = 0
+        while i < n {
+            // x86_64 stride is 3 u32 words (12 bytes)
+            let base = i.to_u64() * 3
+            let ev_mask = events.words[base]
+            let fd = events.words[base + 1].to_i32()
+            i += 1
+
+            if fd == listen_raw {
+                let lfd = std.os.from_raw(listen_raw)
+                while true {
+                    let cfd = try { std.os.accept_nonblocking(lfd)? } catch { std.os.Errno { .. } => break }
+                    std.os.set_option(cfd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
+                    let craw = std.os.into_raw(move cfd)
+                    let cev = make_ep_entry(
+                        std.os.EPOLLIN | std.os.EPOLLET | std.os.EPOLLRDHUP,
+                        craw,
+                    )
+                    let _ = std.os.EpollSys.epoll_ctl(epfd, std.os.EPOLL_CTL_ADD, craw, cev) ?? 0
+                }
+                let _ = std.os.into_raw(move lfd)
+            } else {
+                if (ev_mask & (std.os.EPOLLERR | std.os.EPOLLHUP)) != 0 {
+                    close_raw(fd)
+                    continue
+                }
+                let closed = false
+                let cfd = std.os.from_raw(fd)
+                while true {
+                    let rn = try { std.os.recv(cfd, mut rbuf[0..RBUF_LEN])? } catch { std.os.Errno { .. } => break }
+                    if rn == 0 {
+                        closed = true
+                        break
+                    }
+                    let rs = rbuf.view_of()
+                    if rn <= 256 && rn >= 4 {
+                        let tail = load_u32_le(rs, rn - 4)
+                        if tail == CRLFCRLF {
+                            let _ = std.os.send(cfd, resp_slice) ?? 0
+                            break
+                        }
+                    }
+                    let reqs: u64 = 0
+                    let j: u64 = 0
+                    let end = if rn >= 3 { rn - 3 } else { 0 }
+                    while j < end {
+                        if load_u32_le(rs, j) == CRLFCRLF {
+                            reqs += 1
+                            j += 4
+                        } else {
+                            j += 1
+                        }
+                    }
+                    if reqs == 0 {
+                        reqs = 1
+                    }
+                    while reqs > 0 {
+                        let chunk = if reqs > BATCH_MAX { BATCH_MAX } else { reqs }
+                        let _ = std.os.send(cfd, bslice[0..(chunk * rslice_len)]) ?? 0
+                        reqs -= chunk
+                    }
+                    if rn < RBUF_LEN {
+                        break
+                    }
+                }
+                let raw_back = std.os.into_raw(move cfd)
+                if closed {
+                    close_raw(raw_back)
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn main() needs { std.os.EpollSys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blood 2-worker epoll server (SO_REUSEPORT, EPOLLET, no EAGAIN, tail-u32) listening on :18085\n")?
+    provide { std.tasks.PoolTasks } {
+        let _ = std.tasks.run_workers(WORKERS, |wid| { worker(wid) })
+    }
+}
