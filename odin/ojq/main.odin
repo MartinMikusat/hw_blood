@@ -1424,6 +1424,7 @@ Select_Scratch :: struct {
 Batch_Shared :: struct {
 	mutex:      sync.Mutex,
 	cond:       sync.Cond,
+	done_cond:  sync.Cond,
 	generation: u64,
 	done_count: int,
 	shutdown:   bool,
@@ -3264,7 +3265,9 @@ par_thread :: proc(data: rawptr) {
 		par_process_range(w)
 		sync.mutex_lock(&sh.mutex)
 		sh.done_count += 1
-		sync.cond_broadcast(&sh.cond)
+		if sh.done_count == 3 {
+			sync.cond_signal(&sh.done_cond)
+		}
 		sync.mutex_unlock(&sh.mutex)
 	}
 }
@@ -3391,7 +3394,7 @@ par_batched_all :: proc(fd: posix.FD, size: i64, mode: int, sp: ^Select_Plan, ro
 	sub_s: [4]i64
 	sub_e: [4]i64
 	for batch_start < size {
-		batch_step := i64(512 << 10) if mode == MODE_UPDATE else i64(1 << 20)
+		batch_step := i64(1 << 20) if mode == MODE_UPDATE else i64(2 << 20)
 		batch_end := min(size, batch_start + batch_step)
 		if batch_end < size {
 			batch_end = align_after_newline(fd, batch_end, size)
@@ -3415,7 +3418,7 @@ par_batched_all :: proc(fd: posix.FD, size: i64, mode: int, sp: ^Select_Plan, ro
 		par_process_range(&workers[0])
 		sync.mutex_lock(&shared.mutex)
 		for shared.done_count < 3 {
-			sync.cond_wait(&shared.cond, &shared.mutex)
+			sync.cond_wait(&shared.done_cond, &shared.mutex)
 		}
 		sync.mutex_unlock(&shared.mutex)
 		first_bailed := -1
