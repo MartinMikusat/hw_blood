@@ -22,6 +22,8 @@ foreign libc {
 	close         :: proc(fd: c.int) -> c.int ---
 	setsockopt    :: proc(fd: c.int, level: c.int, optname: c.int, optval: rawptr, optlen: c.uint32_t) -> c.int ---
 	signal        :: proc(signum: c.int, handler: rawptr) -> rawptr ---
+	pthread_self  :: proc() -> u64 ---
+	pthread_setaffinity_np :: proc(thread: u64, cpusetsize: c.size_t, cpuset: rawptr) -> c.int ---
 }
 
 Epoll_Event :: struct #packed {
@@ -44,6 +46,7 @@ IPPROTO_TCP   :: c.int(6)
 SOL_SOCKET    :: c.int(1)
 SO_REUSEADDR  :: c.int(2)
 SO_REUSEPORT  :: c.int(15)
+SO_BUSY_POLL  :: c.int(46)
 TCP_NODELAY   :: c.int(1)
 MSG_NOSIGNAL  :: c.int(0x4000)
 EPOLL_CLOEXEC :: c.int(0x80000)
@@ -93,6 +96,9 @@ make_listener :: proc(port: u16) -> c.int {
 
 worker_proc :: proc(t: ^thread.Thread) {
 	wid := int(t.user_index)
+	cpuset: [16]u64
+	cpuset[0] = u64(1) << u64(wid)
+	pthread_setaffinity_np(pthread_self(), size_of(cpuset), &cpuset[0])
 	listen_fd := make_listener(PORT)
 	epfd := epoll_create1(EPOLL_CLOEXEC)
 	if epfd < 0 {
@@ -127,6 +133,8 @@ worker_proc :: proc(t: ^thread.Thread) {
 						break
 					}
 					setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, size_of(one))
+					bp: c.int = 50
+					setsockopt(cfd, SOL_SOCKET, SO_BUSY_POLL, &bp, size_of(bp))
 					cev := Epoll_Event {
 						events = EPOLLIN | EPOLLET | EPOLLRDHUP,
 						data   = u64(cfd),

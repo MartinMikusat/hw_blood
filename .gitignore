@@ -12,6 +12,7 @@ http_demo/server_c_uring
 http_demo/server_go
 http_demo/server_odin
 http_demo/server_odin_linux
+http_demo/server_odin_uring_linux
 http_demo/server_odin_linux_nat
 http_demo/server_odin_dbg
 http_demo/server_odin_nobc

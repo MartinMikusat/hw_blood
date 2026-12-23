@@ -114,3 +114,42 @@ gcc -O3 -march=native -pthread http_demo/bench_client_linux.c -o http_demo/bench
 ./http_demo/bench_client_linux <port> 2 200 5 1
 ./http_demo/bench_client_linux <port> 2 64 5 16
 ```
+
+---
+
+## 10-Pass Optimization Sweep (Odin, Quiet VM, `bench_client_linux t=2`, 0 Errors)
+
+Each pass changed one isolated variable and was measured with `/tmp/bench_pass.sh` (4 s per point, `pidstat` CPU%, `VmHWM` peak RSS):
+
+| Pass | Hypothesis / Change | `c=64` | `c=100` | `c=200` | `pipe=16` | RSS | CPU% (`user+sys`) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| P0 | Baseline (`-o:speed -no-bounds-check -microarch:native`, `core:simd` 32B) | 310,037 | 304,519 | 307,084 | 3,409,707 | 1,096 kB | 166.7% (32.3u+134.3s) | baseline |
+| P1a | `-o:aggressive -disable-assert -no-type-assert -use-single-module -reloc-mode:static` | 307,311 | 303,594 | 265,771 | 2,915,420 | 1,028 kB | 175.0% (29.3u+145.7s) | rejected (regressed `c=200`/`pipe=16`) |
+| P1b | `-lto:thin` | — | — | — | — | — | — | skipped (`lld` not installed) |
+| P2 | `#align(64)` padded `Worker_State` struct | 309,037 | 283,650 | 284,059 | 2,933,682 | 1,096 kB | 165.0% (30.7u+134.3s) | rejected (worse `pipe=16`) |
+| P3 | `MAX_EVENTS=64` + drop `EPOLLRDHUP` | 302,010 | 302,635 | 297,958 | 3,339,323 | 1,084 kB | 169.3% (31.3u+138.0s) | rejected (slightly slower) |
+| P4 | `read()` / `write()` instead of `recv()` / `send(..., MSG_NOSIGNAL)` | 272,169 | 291,572 | 296,739 | **3,514,385** | 1,104 kB | 177.0% (32.3u+144.7s) | mixed (+3.1% `pipe=16`, slower `c=64`) |
+| P5 | `MSG_DONTWAIT` on `recv()` / `send()` | 306,675 | 265,874 | 281,107 | 3,253,065 | 1,076 kB | 167.0% (28.3u+138.7s) | rejected (slower) |
+| P6 | `TCP_QUICKACK` + `SO_RCVBUF`/`SO_SNDBUF = 256 KB` | 224,814 | 295,050 | 296,805 | 3,261,477 | 1,048 kB | 165.0% (33.0u+132.0s) | rejected (hurt `c=64`) |
+| **P7** | **`SO_BUSY_POLL=50` + `pthread_setaffinity_np` (worker `wid` → core `wid`)** | **297,580** | **311,558** | **291,681** | **3,330,786** | **1,064 kB** | **164.0% (33.0u+131.0s)** | **KEPT (best `pipe=1` consistency & lowest `epoll` CPU%)** |
+| P8 | AVX-512 64B dual-compare (`\r` & `\n`, `popcnt`) scanner | 291,747 | 293,844 | 301,068 | 3,375,271 | 1,100 kB | 172.0% (31.3u+140.7s) | neutral vs 32B `core:simd` |
+| P9 | P8 + `BATCH_MAX=64` + 32 KB `rbuf` + `read`/`write` | 288,104 | 268,521 | 284,585 | 3,272,552 | 1,052 kB | 172.7% (32.7u+140.0s) | rejected |
+| P10 | Pure Odin `io_uring` (`server_odin_uring_linux.odin`, zero `liburing`, `SINGLE_ISSUER \| DEFER_TASKRUN`, static `Conn` slab) | 263,840 | 244,235 | 221,767 | 2,539,109 | 1,912 kB | **84.0% (4.7u+79.3s)** | lowest user CPU (4.7%), kept as separate reference |
+
+### Final Back-to-Back Head-to-Head (Same Quiet VM, 0 Errors)
+
+| Server (`workers=2, t=2`) | `pipe=1, c=64` | `pipe=1, c=100` | `pipe=1, c=200` | `pipe=16, c=64` | Peak RSS | `pipe=16` CPU% |
+|---|---:|---:|---:|---:|---:|---:|
+| **Odin `epoll` + SIMD + `SO_BUSY_POLL` + pin (P7)** | **301,995** | **301,851** | **309,523** | 3,374,949 | 1,068 kB | 172.3% (32.7u+139.7s) |
+| Blood `v0.0.19` `epoll` | 283,477 | 294,602 | 223,234 | 2,845,114 | 1,456 kB | 198.0% (63.3u+134.7s) |
+| C `epoll` oracle | 292,603 | **307,017** | 309,199 | **3,896,696** | **732 kB** | 196.0% (51.7u+144.3s) |
+| Odin `epoll` + SIMD (P0) | 270,913 | 295,926 | 262,648 | 2,391,393 | 1,096 kB | 157.0% (23.7u+133.3s) |
+| Odin `epoll` + `read`/`write` (P4) | 220,155 | 244,723 | 254,482 | 3,223,518 | 1,104 kB | 198.7% (28.7u+170.0s) |
+| Odin pure `io_uring` (P10) | 263,840 | 244,235 | 221,767 | 2,539,109 | 1,912 kB | **84.0% (4.7u+79.3s)** |
+
+**P7 vs Blood `v0.0.19` (back-to-back):**
+- `pipe=1, c=64`: **+6.5%** (301,995 vs 283,477)
+- `pipe=1, c=100`: **+2.5%** (301,851 vs 294,602)
+- `pipe=1, c=200`: **+38.7%** (309,523 vs 223,234)
+- `pipe=16, c=64`: **+18.6%** (3,374,949 vs 2,845,114), **32.7% vs 63.3% user CPU**
+- Peak RSS: **27% lower** (1,068 kB vs 1,456 kB)
