@@ -403,33 +403,6 @@ find_byte_vec :: proc(data: []u8, from: int, to: int, vec: #simd[16]u8, needle: 
 	return -1
 }
 
-find_byte :: proc(data: []u8, from: int, needle: u8) -> int {
-	return find_byte_vec(data, from, len(data), simd_vec(needle), needle)
-}
-
-// Find whichever of needle1/needle2 occurs first in data[from:to].
-// Returns (index, which) with which 1 or 2, or (-1, 0).
-find2_vec :: proc(data: []u8, from: int, to: int, vec1: #simd[16]u8, n1: u8, vec2: #simd[16]u8, n2: u8) -> (int, int) {
-	i := from
-	for i + 16 <= to {
-		v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(data[i:])))
-		eq1 := simd.lanes_eq(v, vec1)
-		eq2 := simd.lanes_eq(v, vec2)
-		if simd.reduce_or(simd.bit_or(eq1, eq2)) != 0 {
-			for j := 0; j < 16; j += 1 {
-				if data[i + j] == n1 { return i + j, 1 }
-				if data[i + j] == n2 { return i + j, 2 }
-			}
-		}
-		i += 16
-	}
-	for ; i < to; i += 1 {
-		if data[i] == n1 { return i, 1 }
-		if data[i] == n2 { return i, 2 }
-	}
-	return -1, 0
-}
-
 // 16-byte NEON newline scan. Caller guarantees p < limit and >= 16
 // readable padding bytes past limit (sentinel '\n'), so the unaligned
 // load at any p < limit is in bounds and a newline is always found.
@@ -461,23 +434,6 @@ skip_field_simd :: #force_inline proc(d: [^]u8, start: int, v_fs, v_nl: #simd[16
 		if hi != 0 { return p + 8 + int(intrinsics.count_trailing_zeros(hi) >> 3) }
 		p += 16
 	}
-}
-
-// Extract 1-based field k from line data[ls:le] split on single-byte fs.
-// Returns (start, end, ok).
-extract_field :: proc(data: []u8, ls: int, le: int, fs_vec: #simd[16]u8, fs: u8, k: int) -> (int, int, bool) {
-	if k == 0 { return ls, le, true }
-	cur := ls
-	start := ls
-	for f := 1; f < k; f += 1 {
-		idx := find_byte_vec(data, cur, le, fs_vec, fs)
-		if idx < 0 { return 0, 0, false }
-		start = idx + 1
-		cur = idx + 1
-	}
-	end := find_byte_vec(data, start, le, fs_vec, fs)
-	if end < 0 { end = le }
-	return start, end, true
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +558,7 @@ fm_grow :: proc(fm: ^FlatMap) {
 		for fm.entries[pos].used { pos = (pos + 1) & mask }
 		fm.entries[pos] = e
 	}
+	delete(old)
 }
 
 fm_inc :: proc(fm: ^FlatMap, key: string) {
@@ -622,12 +579,7 @@ fm_inc :: proc(fm: ^FlatMap, key: string) {
 			fm.count += 1
 			return
 		}
-		same := false
-		if len(key) <= 8 {
-			same = e.key_word == word && len(e.key) == len(key)
-		} else {
-			same = e.key == key
-		}
+		same := (e.key_word == word && len(e.key) == len(key)) if len(key) <= 8 else (e.key == key)
 		if e.hash == h && same {
 			e.val += 1
 			return
@@ -2873,6 +2825,13 @@ detect_fast :: proc(prog: ^Program) -> FastPlan {
 		if delta != 0 && is_print_var(endst, vname) {
 			cmps := make([dynamic]FieldCmp, 0, 4)
 			if collect_cmps(main_rule.pattern, &cmps) && len(cmps) > 0 {
+				dup := false
+				for ci := 0; ci < len(cmps) && !dup; ci += 1 {
+					for cj := ci + 1; cj < len(cmps); cj += 1 {
+						if cmps[ci].field == cmps[cj].field { dup = true; break }
+					}
+				}
+				if dup { return plan }
 				plan.kind = .FilterCount
 				plan.var_name = vname
 				plan.delta = delta
@@ -3001,6 +2960,7 @@ stream_chunk :: proc(st: ^Stream, fd: posix.FD) -> ([]u8, int) {
 			st.n = 0
 			for {
 				nw := posix.read(fd, raw_data(st.buf[:STREAM_CHUNK]), c.size_t(STREAM_CHUNK))
+				if nw < 0 && posix.errno() == .EINTR { continue }
 				if nw <= 0 {
 					st.eof = true
 					break
@@ -3031,6 +2991,9 @@ stream_chunk :: proc(st: ^Stream, fd: posix.FD) -> ([]u8, int) {
 		want := STREAM_CHUNK
 		if st.n + want > len(st.buf) - 32 { want = len(st.buf) - 32 - st.n }
 		nw := posix.read(fd, raw_data(st.buf[st.n:st.n + want]), c.size_t(want))
+		for nw < 0 && posix.errno() == .EINTR {
+			nw = posix.read(fd, raw_data(st.buf[st.n:st.n + want]), c.size_t(want))
+		}
 		if nw <= 0 {
 			st.eof = true
 		} else {
@@ -3299,7 +3262,17 @@ pread_chunk :: proc(fd: c.int, cur_off: ^i64, end_off: i64, buf: []u8, carry: ^i
 	total := 0
 	for total < want {
 		got := posix.pread(posix.FD(fd), raw_data(buf[total:want]), c.size_t(want - total), posix.off_t(cur_off^))
-		if got <= 0 { break }
+		if got < 0 {
+			if posix.errno() == .EINTR { continue }
+			break
+		}
+		if got == 0 {
+			if cur_off^ < end_off {
+				carry^ = -1
+				return nil, 0
+			}
+			break
+		}
 		total += int(got)
 		cur_off^ += i64(got)
 	}
@@ -4948,14 +4921,32 @@ run_fast_gsub :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input, fs: u8) #no
 	exec_end_rules(it)
 }
 
+seed_is_exact_int :: proc(it: ^Interp, var_name: string) -> bool {
+	v, ok := it.vars[var_name]
+	if !ok { return true }
+	if v.kind == .Num { return v.is_int }
+	s := v.s
+	for len(s) > 0 && s[0] == ' ' { s = s[1:] }
+	if len(s) == 0 { return true }
+	_, is_i := parse_fast_i64(s)
+	return is_i
+}
+
 // Dispatch. Returns true if executed. Caller has already run BEGIN.
 run_fast :: proc(it: ^Interp, plan: ^FastPlan, inputs: []Input) -> bool {
 	if !it.fs_single { return false }
 	fs := it.fs_byte
 	switch plan.kind {
-	case .SumField: run_fast_sum(it, plan, inputs, fs)
-	case .FilterCount: run_fast_filter(it, plan, inputs, fs)
-	case .FreqMap: run_fast_freq(it, plan, inputs, fs)
+	case .SumField:
+		if (fs >= '0' && fs <= '9') || fs == '-' || fs == '+' || fs == '.' { return false }
+		if !seed_is_exact_int(it, plan.var_name) { return false }
+		run_fast_sum(it, plan, inputs, fs)
+	case .FilterCount:
+		if !seed_is_exact_int(it, plan.var_name) { return false }
+		run_fast_filter(it, plan, inputs, fs)
+	case .FreqMap:
+		if arr, ok := it.arrays[plan.arr_name]; ok && len(arr) > 0 { return false }
+		run_fast_freq(it, plan, inputs, fs)
 	case .GsubPrint: run_fast_gsub(it, plan, inputs, fs)
 	case .None: return false
 	}

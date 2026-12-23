@@ -60,7 +60,7 @@ Matcher :: struct {
 	word:          bool,
 	line_number:   bool,
 	line_no_start: int,
-	steps:         int,
+	steps:         int, // backtracker budget remaining for the current line
 	depth:         int,
 	// Thompson NFA (present only when the pattern has no backrefs/lookarounds
 	// and no wide sets); linear-time, so no catastrophic backtracking.
@@ -649,7 +649,16 @@ bt_step :: #force_inline proc(m: ^Matcher, n: ^Node, pos: int) -> int {
 	return w
 }
 
+// One backtracker step; false when the per-line budget is exhausted.
+bt_tick :: #force_inline proc(m: ^Matcher) -> bool {
+	m.steps -= 1
+	return m.steps >= 0
+}
+
 bt_resume :: proc(m: ^Matcher, k: ^Cont, pos: int) -> bool {
+	if !bt_tick(m) {
+		return false
+	}
 	switch k.kind {
 	case .Accept:
 		return true
@@ -670,7 +679,18 @@ bt_resume :: proc(m: ^Matcher, k: ^Cont, pos: int) -> bool {
 		m.caps[g] = old
 		return false
 	case .Repeat:
-		if pos == k.start {
+		if k.start < 0 {
+			// Required iteration (start encodes its start position as -pos-1)
+			// matched zero-width: short-circuit the remaining required
+			// count to the last one so empty repeats cannot recurse deeply.
+			if pos == -k.start - 1 {
+				next_count := k.index
+				if next_count < k.node.min - 1 {
+					next_count = k.node.min - 1
+				}
+				return bt_repeat(m, k.node, next_count, pos, k.next)
+			}
+		} else if pos == k.start {
 			return bt_resume(m, k.next, pos)
 		}
 		return bt_repeat(m, k.node, k.index, pos, k.next)
@@ -679,11 +699,16 @@ bt_resume :: proc(m: ^Matcher, k: ^Cont, pos: int) -> bool {
 }
 
 bt_repeat :: proc(m: ^Matcher, r: ^Node, count, pos: int, k: ^Cont) -> bool {
+	if !bt_tick(m) {
+		return false
+	}
 	again := Cont{kind = .Repeat, node = r, index = count + 1, start = pos, next = k}
 	one := [1]^Node{r.child}
 	if count < r.min {
-		// Required iterations may be empty, so disable the empty check.
-		again.start = -1
+		// Required iterations may be empty: encode the iteration start
+		// as -pos-1 so bt_resume can spot zero-width matches and
+		// short-circuit the remaining required count.
+		again.start = -pos - 1
 		return bt_seq(m, one[:], 0, pos, &again)
 	}
 	more := r.max < 0 || count < r.max
@@ -792,6 +817,9 @@ bt_seq :: proc(m: ^Matcher, seq: []^Node, index, pos: int, k: ^Cont) -> bool {
 	}
 	i, pos := index, pos
 	for i < len(seq) {
+		if !bt_tick(m) {
+			return false
+		}
 		n := seq[i]
 		i += 1
 		switch n.kind {
@@ -1091,7 +1119,7 @@ bt_line :: proc(m: ^Matcher, line: []u8) -> bool {
 	if m.has_nfa {
 		return nfa_line(m, line)
 	}
-	m.steps = 0
+	m.steps = 1_000_000 + len(line) * 16
 	m.depth = 0
 	accept := Cont{kind = .Accept}
 	anchored := len(m.root.alts) == 1 && len(m.root.alts[0]) > 0 && m.root.alts[0][0].kind == .Bol
@@ -1189,7 +1217,6 @@ anchor_rank :: proc(c: u8, fold: bool) -> int {
 	case '(', ')', '{', '}', '[', ']', ';', ',', '.', '=', ':', '<', '>', '"', '\'', '_', '-', '+', '*', '/', '\\', '|', '&', '!', '?', '#', '$', '%', '^', '~', '`', '@': return 20
 	case: return 80
 	}
-	return 100
 }
 
 pick_anchors :: #force_inline proc(lit: []u8, fold: bool) -> (o0, o1: int) {
@@ -1264,14 +1291,16 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int #no_b
 		return find_exact(data, from, lit)
 	}
 	o0, o1 := pick_anchors(lit, true)
-	max_off := o1
 	m0, w0 := find_anchor(m, lit[o0])
 	m1, w1 := find_anchor(m, lit[o1])
 	p := raw_data(data)
 	i := from
-	for i + max_off + 16 <= len(data) {
+	// o0, o1 < size, so i+size+15 <= len(data) keeps every lane load and
+	// every candidate validation (pos+size) in bounds; the scalar tail
+	// below covers all remaining positions.
+	for i + size + 15 <= len(data) {
 		// Skip 64-byte blocks without any candidate.
-		for i + max_off + 64 <= len(data) {
+		for i + size + 63 <= len(data) {
 			h0 := simd.lanes_eq(load16(p, i + o0) | m0, w0) & simd.lanes_eq(load16(p, i + o1) | m1, w1)
 			h1 := simd.lanes_eq(load16(p, i + 16 + o0) | m0, w0) & simd.lanes_eq(load16(p, i + 16 + o1) | m1, w1)
 			h2 := simd.lanes_eq(load16(p, i + 32 + o0) | m0, w0) & simd.lanes_eq(load16(p, i + 32 + o1) | m1, w1)
@@ -1281,7 +1310,7 @@ find_literal :: proc(m: ^Matcher, data: []u8, from: int, lit: []u8) -> int #no_b
 			}
 			i += 64
 		}
-		if i + max_off + 16 > len(data) {
+		if i + size + 15 > len(data) {
 			break
 		}
 		eq := simd.lanes_eq(load16(p, i + o0) | m0, w0) & simd.lanes_eq(load16(p, i + o1) | m1, w1)
@@ -1317,15 +1346,15 @@ find_exact :: proc(data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 	p := raw_data(data)
 	lit_p := raw_data(lit)
 	o0, o1 := pick_anchors(lit, false)
-	max_off := o1
 	v0, v1 := V16(lit_p[o0]), V16(lit_p[o1])
 	lit4: u32
 	if size == 5 {
 		lit4 = intrinsics.unaligned_load((^u32)(lit_p))
 	}
 	i := from
-	for i + max_off + 16 <= len(data) {
-		for i + max_off + 64 <= len(data) {
+	// See find_literal: this bound keeps loads and validations in bounds.
+	for i + size + 15 <= len(data) {
+		for i + size + 63 <= len(data) {
 			h0 := simd.lanes_eq(load16(p, i + o0), v0) & simd.lanes_eq(load16(p, i + o1), v1)
 			h1 := simd.lanes_eq(load16(p, i + 16 + o0), v0) & simd.lanes_eq(load16(p, i + 16 + o1), v1)
 			h2 := simd.lanes_eq(load16(p, i + 32 + o0), v0) & simd.lanes_eq(load16(p, i + 32 + o1), v1)
@@ -1335,7 +1364,7 @@ find_exact :: proc(data: []u8, from: int, lit: []u8) -> int #no_bounds_check {
 			}
 			i += 64
 		}
-		if i + max_off + 16 > len(data) {
+		if i + size + 15 > len(data) {
 			break
 		}
 		eq := simd.lanes_eq(load16(p, i + o0), v0) & simd.lanes_eq(load16(p, i + o1), v1)

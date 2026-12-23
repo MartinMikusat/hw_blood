@@ -55,7 +55,7 @@ O_RDONLY :: 0
 O_DIRECTORY :: 0x100000
 O_CLOEXEC :: 0x1000000
 _SC_NPROCESSORS_ONLN :: 58
-RLIMIT_NOFILE :: 7
+RLIMIT_NOFILE :: 8
 MAX_OPEN_FDS :: 128
 
 lower_ascii :: proc(b: u8) -> u8 {
@@ -112,7 +112,6 @@ lower_clone :: proc(src: []u8) -> []u8 {
 	for i in 0 ..< len(out) { out[i] = lower_ascii(out[i]) }
 	return out
 }
-str_clone_b :: proc(src: []u8) -> string { return transmute(string)clone_bytes(src) }
 
 // ---------- glob matcher (* ? ** [...] \) ----------
 glob_class_match :: proc(pat: []u8, start: int, ch: u8, ci: bool) -> (matched: bool, next_i: int, closed: bool) {
@@ -277,6 +276,7 @@ make_rule :: proc(raw_in: []u8) -> (rule: Ignore_Rule, ok: bool) {
 	if negated { raw = raw[1:] }
 	// cleaned copy: unescape "\ " and leading "\#"/"\!"
 	buf: [dynamic]u8
+	defer delete(buf)
 	reserve(&buf, len(raw) + 1)
 	for i := 0; i < len(raw); i += 1 {
 		if raw[i] == '\\' && i + 1 < len(raw) && (raw[i + 1] == ' ' || (i == 0 && (raw[i + 1] == '#' || raw[i + 1] == '!'))) {
@@ -854,6 +854,7 @@ Shared :: struct {
 g_shared: Shared
 g_multi: bool
 g_nthreads: int
+g_had_error: i32
 
 init_worker :: proc(w: ^Worker) {
 	reserve(&w.out_buf, 16384)
@@ -879,11 +880,11 @@ write_all_stdout :: proc(data: []u8) {
 	for off < len(data) {
 		rem := len(data) - off
 		n := int(sys_write(1, rawptr(&data[off]), c.size_t(rem)))
-		if n < 0 {
-			if posix.errno() == .EINTR { continue }
+		if n < 0 && posix.errno() == .EINTR { continue }
+		if n <= 0 {
+			sync.atomic_store_explicit(&g_had_error, i32(1), .Relaxed)
 			break
 		}
-		if n == 0 { break }
 		off += n
 	}
 }
@@ -893,9 +894,6 @@ flush_worker :: proc(w: ^Worker) {
 	write_all_stdout(w.out_buf[:])
 	if g_multi { sync.unlock(&g_shared.out_mutex) }
 	clear(&w.out_buf)
-}
-out_append :: proc(w: ^Worker, data: []u8) {
-	append(&w.out_buf, ..data)
 }
 raise_nofile :: proc() {
 	rl: Rlimit
@@ -983,12 +981,6 @@ read_named_file_at :: proc(w: ^Worker, dirfd: c.int, cname: cstring) -> (content
 	}
 	sys_close(fd)
 	return w.file_buf[:], true
-}
-path_exists_at :: proc(dirfd: c.int, cname: cstring) -> bool {
-	fd := sys_openat(dirfd, cname, O_RDONLY | O_CLOEXEC, 0)
-	if fd < 0 { return false }
-	sys_close(fd)
-	return true
 }
 path_exists_suffix :: proc(w: ^Worker, base_len: int, suffix: []u8) -> bool {
 	append(&w.path_scratch, ..suffix)
@@ -1273,7 +1265,7 @@ type_ok :: #force_inline proc(dirfd: posix.FD, cname: cstring, objtype: u32) -> 
 	if (mask & 8) != 0 && objtype == VREG {
 		st: posix.stat_t
 		if posix.fstatat(dirfd, cname, &st, posix.AT_Flags{.SYMLINK_NOFOLLOW}) == .OK {
-			if posix.S_ISREG(st.st_mode) && (u32(st.st_mode) & 0o111) != 0 { return true }
+			if posix.S_ISREG(st.st_mode) && (.IXUSR in st.st_mode || .IXGRP in st.st_mode || .IXOTH in st.st_mode) { return true }
 		}
 	}
 	if (mask & 16) != 0 {
@@ -1356,6 +1348,8 @@ process_dir :: proc(w: ^Worker, task: Task) {
 		}
 		base_len = len(w.path_scratch)
 		append(&w.path_scratch, u8(0))
+		// Full-path fallback when try_child_fd hit MAX_OPEN_FDS: not counted
+		// in open_fds, but bounded by in-flight tasks; never blocks on open_fds.
 		fd = sys_open(transmute(cstring)(rawptr(&w.path_scratch[0])), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 		non_zero_resize(&w.path_scratch, base_len)
 		if fd < 0 { return }
@@ -1988,6 +1982,7 @@ main :: proc() {
 	} else {
 		run_multi(n)
 	}
+	if sync.atomic_load_explicit(&g_had_error, .Relaxed) != 0 { os.exit(1) }
 }
 
 
